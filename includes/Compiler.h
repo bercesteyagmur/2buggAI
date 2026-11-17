@@ -25,6 +25,9 @@ public:
 
     std::string compileJava(const std::vector<std::string>& sources);
 
+    // Ergebnis eines bereits gelaufenen Maven/Gradle-Builds übernehmen; liefert das Jar ("" bei Fehler)
+    std::string useBuildResult(const std::string& output, bool ok, const std::string& projectPath, bool maven);
+
     std::string compileMaven(const std::string& projectPath);
     std::string compileGradle(const std::string& projectPath);
 

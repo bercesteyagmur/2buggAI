@@ -75,6 +75,8 @@ Detects the programming language from file extensions:
 
 `printComponentTable()` prints them as `PATH | ROLE | LANGUAGES | BUILD | FRAMEWORK | VERSION`; the JSON report contains them as `components`.
 
+`WebEnvironmentManager::setupComponents()` then sets these components up (only for Java/Kotlin backends or Angular/React frontends; PHP keeps its own setup): `docker compose up -d --wait` for the DB unless its containers already run, matching JDK (installed via apt if missing) + `mvnw`/`mvn` or `gradlew`/`gradle` build for each backend, `npm ci` + `npm run build` for each frontend. Every step is printed as ✓/✗ and collected for the `COMPONENT SETUP` summary. The Java flow in `main.cpp` reuses the backend build step (`Compiler::useBuildResult`) instead of building again; `Compiler::compileMaven` (used for re-builds in the fix loop) prefers `mvnw` and installs `maven` via apt if it is missing.
+
 ### 3.4 Compiler
 Handles compilation per language:
 

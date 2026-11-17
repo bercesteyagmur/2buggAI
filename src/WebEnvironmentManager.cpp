@@ -105,6 +105,7 @@ SetupStep WebEnvironmentManager::runStep(const std::string& name,
     SetupStep step;
     step.name = name;
     step.command = command;
+    step.dir = projectPath;
     step.result = run_capture("cd " + ShellQuote::quote(projectPath) + " && " + command);
     return step;
 }
@@ -571,6 +572,100 @@ std::vector<SetupStep> WebEnvironmentManager::runChecks(const std::string& proje
             std::string pm = detectPackageManager(projectPath);
             steps.push_back(runStep("runtime: js tests", projectPath,
                 "NODE_OPTIONS=\"--enable-source-maps --stack-trace-limit=50\" timeout 900 " + pm + " run " + test));
+        }
+    }
+
+    return steps;
+}
+
+std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string& projectPath,
+                                                              const std::vector<Component>& components) {
+    std::vector<SetupStep> steps;
+    // run_capture streamt die Ausgabe schon live; nur nicht gestreamte Schritte (printOutput) hier ausgeben
+    auto add = [&](const SetupStep& s, bool printOutput = false) {
+        steps.push_back(s);
+        std::cout << (s.ok() ? "✓ " : "✗ ") << s.name << "\n";
+        if (!s.ok() && printOutput) std::cout << s.result.output << "\n";
+        return s.ok();
+    };
+    auto dirOf = [&](const Component& c) { return (fs::path(projectPath) / c.path).lexically_normal(); };
+    auto fixedStep = [](const std::string& name, const std::string& command, bool ok, const std::string& output) {
+        SetupStep s;
+        s.name = name;
+        s.command = command;
+        s.result.exit_code = ok ? 0 : 1;
+        s.result.output = output;
+        return s;
+    };
+
+    std::cout << "\n╔══════════════════════════════════════════════════════════╗\n";
+    std::cout << "║  PROJECT SETUP (DB / Backend / Frontend)                 ║\n";
+    std::cout << "╚══════════════════════════════════════════════════════════╝\n";
+
+    // DB: pro Compose-Ordner einmal starten, außer alle DB-Images laufen dort schon
+    std::set<std::string> composeDirs;
+    for (const auto& c : components) {
+        if (c.role != "db" || c.build != "docker" || !composeDirs.insert(c.path).second) continue;
+        const std::string dir = dirOf(c).string();
+        const std::string running = readCommandOutput("cd " + ShellQuote::quote(dir)
+            + " && docker compose ps --status running --format '{{.Image}}' 2>/dev/null");
+        const bool allRunning = std::all_of(components.begin(), components.end(), [&](const Component& d) {
+            return d.role != "db" || d.build != "docker" || d.path != c.path || running.find(d.framework) != std::string::npos;
+        });
+        if (allRunning) {
+            add(fixedStep("db " + c.path + ": läuft bereits", "docker compose ps", true, running));
+        } else {
+            add(runStep("db " + c.path + ": docker compose up", dir, "docker compose up -d --wait"));
+        }
+    }
+
+    for (const auto& c : components) {
+        if (c.role != "backend") continue;
+        const fs::path dir = dirOf(c);
+        const bool maven = c.build == "maven";
+        const std::string wrapper = maven ? "mvnw" : "gradlew";
+        const bool hasWrapper = fs::exists(dir / wrapper);
+
+        // Untermodul ohne eigenen Wrapper baut der Eltern-Build mit
+        const bool parentBuilds = std::any_of(components.begin(), components.end(), [&](const Component& p) {
+            return &p != &c && p.role == "backend" && (p.path == "." || c.path.rfind(p.path + "/", 0) == 0);
+        });
+        if (parentBuilds && !hasWrapper) continue;
+
+        // c.version ist "java 17" bzw. "java 1.8"
+        std::string version = c.version.rfind("java ", 0) == 0 ? c.version.substr(5) : "";
+        if (version.rfind("1.", 0) == 0) version = version.substr(2);
+        std::string javaEnv;
+        if (!version.empty() && std::all_of(version.begin(), version.end(), ::isdigit)) {
+            const std::string find = "ls -d /usr/lib/jvm/java-" + version + "-openjdk-* 2>/dev/null | head -n 1";
+            std::string home = trim(readCommandOutput(find));
+            if (home.empty() && aptInstall({"openjdk-" + version + "-jdk-headless"})) home = trim(readCommandOutput(find));
+            if (!add(fixedStep("backend " + c.path + ": JDK " + version, find, !home.empty(),
+                               home.empty() ? "JDK " + version + " nicht gefunden, apt install openjdk-" + version + "-jdk-headless fehlgeschlagen" : home), true)) {
+                continue;
+            }
+            javaEnv = "export JAVA_HOME=" + ShellQuote::quote(home) + " PATH=" + ShellQuote::quote(home + "/bin") + ":\"$PATH\" && ";
+        }
+
+        std::string tool = maven ? "mvn" : "gradle";
+        if (hasWrapper) {
+            tool = "chmod +x " + wrapper + " && ./" + wrapper;
+        } else if (!commandExists(tool)) {
+            aptInstall({maven ? "maven" : "gradle"});
+        }
+        add(runStep("backend " + c.path + ": " + c.build + " build", dir.string(),
+                    javaEnv + tool + (maven ? " -B package -DskipTests" : " build -x test")));
+    }
+
+    for (const auto& c : components) {
+        if (c.role != "frontend") continue;
+        const std::string dir = dirOf(c).string();
+        if (!ensureNode(dir)) std::cerr << "Could not install Node.js\n";
+
+        // npm ci braucht ein Lockfile
+        const std::string install = fs::exists(fs::path(dir) / "package-lock.json") ? "npm ci" : "npm install";
+        if (add(runStep("frontend " + c.path + ": " + install, dir, install))) {
+            add(runStep("frontend " + c.path + ": npm run build", dir, "npm run build"));
         }
     }
 

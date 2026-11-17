@@ -188,6 +188,16 @@ For every project folder the tool prints a table `PATH | ROLE | LANGUAGES | BUIL
 
 Source files are counted for the deepest backend/frontend folder they lie in. `node_modules`, `target`, `build`, `dist`, `.angular`, `.gradle` and `.git` are skipped.
 
+### Component setup
+
+If a Java/Kotlin backend or an Angular/React frontend is detected (PHP projects stay with the web pipeline), the project is set up locally before the analysis. Each step prints `✓` or `✗`; failing steps show their output.
+
+| Component | Steps |
+|-----------|-------|
+| `db` (compose) | `docker compose up -d --wait`, skipped if the DB containers already run |
+| `backend` | JDK from the detected Java version (`/usr/lib/jvm/java-<v>-openjdk-*`, else `apt install openjdk-<v>-jdk-headless`), then `./mvnw` / `mvn -B package -DskipTests` or `./gradlew` / `gradle build -x test`; sub-modules without their own wrapper are built by the parent. The analysis reuses this build (no second `clean install`); a Spring Boot jar is started for at most 60 s, a timeout counts as "server running". The old Java path (`Compiler`) also prefers `mvnw` and installs `maven` via apt if neither exists |
+| `frontend` | `npm ci` (`npm install` without `package-lock.json`), then `npm run build` |
+
 ### Python environment management
 
 For Python projects, the tool:
@@ -307,6 +317,7 @@ critical / high / medium / low
 | `ArgumentParser` | CLI argument parsing and validation |
 | `FileCollector` | Source file and include dir collection |
 | `LanguageDetector` | Extension-based language detection and component detection (DB/backend/frontend) |
+| `WebEnvironmentManager` | PHP/JS project setup and component setup (docker compose, JDK + Maven/Gradle, npm) |
 | `Compiler` | C/C++/Java compilation |
 | `JavaProjectDetector` | Detects Maven, Gradle, Spring Boot project types |
 | `EnvironmentManager` | Python virtual environment creation and management |

@@ -306,3 +306,23 @@ php | dependency_version_mismatch | detect_from_output | dependency_version_mism
 php | dependency_version_conflict | detect_from_output | dependency_version_conflict
 
 javascript | build_toolchain_misconfiguration | detect_from_output | build_toolchain_misconfiguration
+
+java | naming_inconsistency | detect_from_output | naming_inconsistency
+
+java | environment_dependency | detect_from_output | environment_dependency
+
+general | dependency_version_incompatibility | detect_from_output | dependency_version_incompatibility
+
+java | invalid_query_method | detect_from_output | invalid_query_method
+
+java | test_environment_dependency | detect_from_output | test_environment_dependency
+
+general | dependency_mismatch | detect_from_output | dependency_mismatch
+
+java | integration_test_environment | detect_from_output | integration_test_environment
+
+java | process_timeout | detect_from_output | process_timeout
+
+java | external_dependency_in_test | detect_from_output | external_dependency_in_test
+
+java | integration_test_environment_dependency | detect_from_output | integration_test_environment_dependency

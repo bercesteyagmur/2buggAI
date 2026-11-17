@@ -1,6 +1,7 @@
 #include "Compiler.h"
 #include "ShellQuote.h"
 #include "ProcessRunner.h"
+#include "WebEnvironmentManager.h"
 
 #include <filesystem>
 #include <iostream>
@@ -486,6 +487,19 @@ std::string Compiler::compileJava(const std::vector<std::string>& sources) {
     return runScript;
 }
 
+// Erstes *.jar in dir, "" wenn keins da ist
+static std::string findJar(const std::string& dir) {
+    std::string jar = run_capture("ls " + ShellQuote::quote(dir) + "/*.jar 2>/dev/null | head -n 1").output;
+    jar.erase(std::remove(jar.begin(), jar.end(), '\n'), jar.end());
+    return jar;
+}
+
+// Ergebnis eines schon gelaufenen Builds (Komponenten-Setup) übernehmen statt neu zu bauen
+std::string Compiler::useBuildResult(const std::string& output, bool ok, const std::string& projectPath, bool maven) {
+    lastCompileOutput = output;
+    return ok ? findJar(projectPath + (maven ? "/target" : "/build/libs")) : "";
+}
+
 std::string Compiler::compileMaven(const std::string& projectPath) {
 
     std::string javaHome = detectRequiredJavaHome(projectPath);
@@ -512,10 +526,17 @@ std::string Compiler::compileMaven(const std::string& projectPath) {
             " && export PATH=$JAVA_HOME/bin:$PATH && ";
     }
 
+    std::string mvn = "mvn";
+    if (std::filesystem::exists(projectPath + "/mvnw")) {
+        mvn = "chmod +x mvnw && ./mvnw";
+    } else if (!WebEnvironmentManager::commandExists("mvn")) {
+        WebEnvironmentManager::aptInstall({"maven"});
+    }
+
     std::string cmd =
     "cd " + ShellQuote::quote(projectPath) +
     " && " + javaEnv +
-    "mvn clean install -DskipTests=false 2>&1";
+    mvn + " clean install -DskipTests=false 2>&1";
 
 
     std::cout << "Executing Maven build:\n" << cmd << "\n\n";
@@ -529,24 +550,8 @@ std::string Compiler::compileMaven(const std::string& projectPath) {
         return "";
     }
 
-    std::string findJarCmd =
-        "ls " + ShellQuote::quote(projectPath + "/target") +
-        "/*.jar 2>/dev/null | head -n 1";
-
-    RunResult jarRes = run_capture(findJarCmd);
-
-    std::string jarPath = jarRes.output;
-
-    jarPath.erase(
-        std::remove(jarPath.begin(), jarPath.end(), '\n'),
-        jarPath.end()
-    );
-
-    if (jarPath.empty()) {
-        std::cout << "Maven build succeeded, but no JAR file was found.\n";
-        return "";
-    }
-
+    std::string jarPath = findJar(projectPath + "/target");
+    if (jarPath.empty()) std::cout << "Maven build succeeded, but no JAR file was found.\n";
     return jarPath;
 }
 
@@ -628,23 +633,7 @@ std::string Compiler::compileGradle(const std::string& projectPath) {
         return "";
     }
 
-    std::string findJarCmd =
-        "ls " + ShellQuote::quote(projectPath + "/build/libs") +
-        "/*.jar 2>/dev/null | head -n 1";
-
-    RunResult jarRes = run_capture(findJarCmd);
-
-    std::string jarPath = jarRes.output;
-
-    jarPath.erase(
-        std::remove(jarPath.begin(), jarPath.end(), '\n'),
-        jarPath.end()
-    );
-
-    if (jarPath.empty()) {
-        std::cout << "Gradle build succeeded, but no JAR file was found.\n";
-        return "";
-    }
-
+    std::string jarPath = findJar(projectPath + "/build/libs");
+    if (jarPath.empty()) std::cout << "Gradle build succeeded, but no JAR file was found.\n";
     return jarPath;
 }

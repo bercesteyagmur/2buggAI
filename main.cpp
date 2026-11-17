@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> files;
         std::vector<std::string> includeDirs;
         std::vector<Component> components;
+        std::vector<SetupStep> setupSteps;
 
         //  FILE COLLECT
         if (fs::is_directory(targetPath)) {
@@ -74,6 +75,15 @@ int main(int argc, char** argv) {
             includeDirs = collector.collectIncludeDirs(targetPath, parser.isRecursive());
             components = LanguageDetector::detectComponents(targetPath);
             LanguageDetector::printComponentTable(components);
+
+            // Nur Java/Kotlin-Backends und Angular/React-SPAs; PHP-Projekte richtet die WebPipeline ein
+            const bool setupNeeded = std::any_of(components.begin(), components.end(), [&](const Component& c) {
+                return c.role == "backend" || (c.role == "frontend" && !fs::exists(fs::path(targetPath) / "composer.json"));
+            });
+            if (setupNeeded) {
+                setupSteps = WebEnvironmentManager::setupComponents(targetPath, components);
+                WebEnvironmentManager::printSummary(setupSteps, "COMPONENT SETUP");
+            }
         } else {
             files.push_back(targetPath);
         }
@@ -294,7 +304,19 @@ int main(int argc, char** argv) {
 
                 std::string javaBuildPath = javaProjectDetector.getBuildPath();
 
-                switch (type) {
+                // Hat das Komponenten-Setup dieses Modul schon gebaut, Ergebnis weiterverwenden statt neu zu bauen
+                const bool isMaven = type == JavaProjectType::Maven || type == JavaProjectType::SpringBootMaven;
+                const bool isGradle = type == JavaProjectType::Gradle || type == JavaProjectType::SpringBootGradle;
+                const auto built = std::find_if(setupSteps.begin(), setupSteps.end(), [&](const SetupStep& s) {
+                    return s.name.rfind("backend ", 0) == 0 && !s.dir.empty() && fs::equivalent(s.dir, javaBuildPath);
+                });
+                const bool reuseBuild = (isMaven || isGradle) && built != setupSteps.end();
+                if (reuseBuild) {
+                    std::cout << "Using build result from component setup (" << built->name << ")\n";
+                    program = compiler.useBuildResult(built->result.output, built->ok(), javaBuildPath, isMaven);
+                }
+
+                if (!reuseBuild) switch (type) {
 
                     case JavaProjectType::PlainJava:
                         std::cout << "Detected Plain Java project\n";
@@ -471,7 +493,8 @@ int main(int argc, char** argv) {
             bool isJar = program.size() > 4 &&
                          program.substr(program.size() - 4) == ".jar";
             if (isJar) {
-                cmd += "java -jar " + ShellQuote::quote(program);
+                // Server (Spring Boot) enden nie von selbst; 60s reichen, um Startfehler zu sehen
+                cmd += "timeout 60s java -jar " + ShellQuote::quote(program);
             } else {
                 cmd += ShellQuote::quote(program);
             }
@@ -482,6 +505,9 @@ int main(int argc, char** argv) {
 
                 cmd += ShellQuote::quote(arg);
             }
+
+            // Jar-Timeout (124) heißt nur: Server läuft noch, kein Fehler
+            if (isJar) cmd = "( " + cmd + " ) 2>&1; rc=$?; [ $rc -eq 124 ] && exit 0; exit $rc";
 
             runRes = run_capture(cmd);
             runPtr = &runRes;
