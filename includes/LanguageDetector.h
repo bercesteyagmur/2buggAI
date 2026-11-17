@@ -8,6 +8,15 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <nlohmann/json.hpp>
+
+// Ein erkannter Projektteil (DB, Backend, Frontend) mit Pfad relativ zum Projektordner.
+struct Component {
+    std::string path, role;
+    std::map<std::string, int> languages;
+    std::string build, framework, version;
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Component, path, role, languages, build, framework, version)
 
 class LanguageDetector {
 private:
@@ -19,6 +28,10 @@ public:
     std::map<std::string, int> detectAll(const std::vector<std::string>& files);
 
     static std::string languageOf(const std::string& path);
+
+    static std::vector<Component> detectComponents(const std::string& root);
+
+    static void printComponentTable(const std::vector<Component>& components);
 };
 
 #endif //INC_2_BUGGY_AI_LANGUAGEDETECTOR_H

@@ -34,7 +34,7 @@ bool FileCollector::isBuildDirectory(const std::string& path) {
         if (s == "node_modules" || s == "vendor" || s == "bower_components"
             || s == "dist" || s == "target" || s == "coverage"
             || s == ".git" || s == ".idea" || s == ".yarn" || s == ".next" || s == ".nuxt"
-            || s == "__pycache__") {
+            || s == "__pycache__" || s == ".angular" || s == ".gradle") {
             return true;
         }
 

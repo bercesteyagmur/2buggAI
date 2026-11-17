@@ -163,6 +163,16 @@ check missing "GEMINI_MODEL genannt"       has "GEMINI_MODEL ist nicht gesetzt (
 check missing "Abbruch vor dem Build"      hasnt "ANALYZING FOLDER"
 check missing "Exit-Code 2"                test "$RC" -eq 2
 
+echo "== detect-components: DB/Backend/Frontend ohne LLM"
+C="$WORK/comp"; mkdir -p "$C/api/target" "$C/ui/node_modules/x"
+printf 'services:\n  db:\n    image: postgres:16\n' > "$C/compose.yml"
+printf '<project>spring-boot<java.version>21</java.version></project>' > "$C/api/pom.xml"; touch "$C/api/target/X.java"
+printf '{"dependencies":{"@angular/core":"^18.0.0"}}' > "$C/ui/package.json"; touch "$C/ui/node_modules/x/i.ts"
+COMP_OUT="$(env -i PATH="$PATH" "$BUGGY" "$C" --detect-components --json-out "$WORK/comp.json" 2>&1)"
+check comp "Tabelle: Spring Boot java 21"  bash -c "grep -qE '^api +\| backend +\| - +\| maven +\| spring-boot +\| java 21' <<<\"\$0\"" "$COMP_OUT"
+check comp "Tabelle: postgres 16"          bash -c "grep -qE '^\. +\| db .*postgres +\| 16' <<<\"\$0\"" "$COMP_OUT"
+check comp "JSON: angular ohne node_modules" python3 -I -c "import json,sys; c={x['path']:x for x in json.load(open(sys.argv[1]))['components']}; sys.exit(0 if c['ui']['framework']=='angular' and c['ui']['languages']=={} else 1)" "$WORK/comp.json"
+
 echo "== Keys in keinem Log"
 check all "keine Fake-Keys in Ausgaben" bash -c "! grep -rqE '$FAKE_GEMINI|$FAKE_CLAUDE|$FAKE_OPENAI' '$WORK'/*.log"
 

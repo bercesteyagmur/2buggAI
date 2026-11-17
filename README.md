@@ -98,6 +98,7 @@ The Makefile requires `g++` with C++20 support and `libcurl`. Both are provided 
 | `-v`, `--verbose` | Show full source code and extended output |
 | `-e`, `--extensions` | Filter by file extensions (e.g. `-e .cpp,.h`) |
 | `--json-out <file>` | Write full JSON report to file |
+| `--detect-components` | Only detect project components (table + `components` in JSON), then exit; no fix description needed |
 | `--api-url <url>` | Override OpenAI API base URL |
 | `--api-token <token>` | Set OpenAI API key via CLI |
 | `--` | Arguments after `--` are forwarded to the target program |
@@ -174,6 +175,18 @@ The tool reads source files from disk before each fix attempt, fully rebuilds th
 | Spring Boot + `build.gradle` | `gradle build` |
 | Nested module with `pom.xml` / `build.gradle` | recurse into module |
 | None of the above | `javac` |
+
+### Component detection
+
+For every project folder the tool prints a table `PATH | ROLE | LANGUAGES | BUILD | FRAMEWORK | VERSION` and stores the same data as `components` in the JSON report. `./buggy ./my_project --detect-components` stops after this step.
+
+| Role | Detected from |
+|------|---------------|
+| `db` | `postgres`/`mysql` image in `compose.yml` / `docker-compose.yml` (version = image tag), otherwise folders with `*.sql` |
+| `backend` | every folder with `pom.xml` / `build.gradle(.kts)` (nested modules included), Spring Boot, Java version from `java.version`, `maven.compiler.release`, `JavaLanguageVersion.of(..)` etc. |
+| `frontend` | `package.json` with Angular (`angular.json` / `@angular/core`) or React; other `package.json` → `node` |
+
+Source files are counted for the deepest backend/frontend folder they lie in. `node_modules`, `target`, `build`, `dist`, `.angular`, `.gradle` and `.git` are skipped.
 
 ### Python environment management
 
@@ -293,7 +306,7 @@ critical / high / medium / low
 |-----------|-------------|
 | `ArgumentParser` | CLI argument parsing and validation |
 | `FileCollector` | Source file and include dir collection |
-| `LanguageDetector` | Extension-based language detection |
+| `LanguageDetector` | Extension-based language detection and component detection (DB/backend/frontend) |
 | `Compiler` | C/C++/Java compilation |
 | `JavaProjectDetector` | Detects Maven, Gradle, Spring Boot project types |
 | `EnvironmentManager` | Python virtual environment creation and management |

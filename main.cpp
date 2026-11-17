@@ -36,6 +36,16 @@ int main(int argc, char** argv) {
     try {
         ArgumentParser parser;
         parser.parse(argc, argv);
+
+        if (parser.isDetectComponents()) {
+            const auto components = LanguageDetector::detectComponents(parser.getTargetPath());
+            LanguageDetector::printComponentTable(components);
+            if (!parser.getJsonOutFile().empty()) {
+                std::ofstream(parser.getJsonOutFile()) << nlohmann::json{{"components", components}}.dump(2);
+                std::cout << "JSON Report gespeichert: " << parser.getJsonOutFile() << "\n";
+            }
+            return 0;
+        }
         LlmProvider::validateEnvironment();  // Pipeline: fehlende Keys/Modelle sofort melden
 
         if (parser.isVerbose()) {
@@ -55,12 +65,15 @@ int main(int argc, char** argv) {
 
         std::vector<std::string> files;
         std::vector<std::string> includeDirs;
+        std::vector<Component> components;
 
         //  FILE COLLECT
         if (fs::is_directory(targetPath)) {
             // Ordner
             files = collector.collectSourceFiles(targetPath, parser.isRecursive());
             includeDirs = collector.collectIncludeDirs(targetPath, parser.isRecursive());
+            components = LanguageDetector::detectComponents(targetPath);
+            LanguageDetector::printComponentTable(components);
         } else {
             files.push_back(targetPath);
         }
@@ -807,6 +820,7 @@ int main(int argc, char** argv) {
                 final_json["detected_errors"] = detectedErrors;
                 final_json["language"] = language;
                 final_json["compile_output"] = compiler.getLastCompileOutput();
+                final_json["components"] = components;
 
             std::ofstream out(parser.getJsonOutFile());
             out << final_json.dump(2);
@@ -843,6 +857,7 @@ int main(int argc, char** argv) {
                     final_json["detected_errors"] = detectedErrors;
                     final_json["language"] = language;
                     final_json["compile_output"] = compiler.getLastCompileOutput();
+                    final_json["components"] = components;
                     final_json["ai_analysis"] = r.text;  // Markdown-Text vom AI
 
                     std::ofstream out(parser.getJsonOutFile());

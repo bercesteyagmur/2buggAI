@@ -15,6 +15,7 @@ class ArgumentParser {
         bool useGdb{false};
         bool useValgrind{false};
         bool runtimeChecks{false};
+        bool detectComponents{false};
         std::string apiUrl;
         std::string apiToken;
         std::string jsonOutFile;
@@ -33,6 +34,7 @@ class ArgumentParser {
     bool isGdbUsed() const;
     bool isValgrindUsed() const;
     bool isRuntimeUsed() const;
+    bool isDetectComponents() const;
     std::string getApiUrl() const;
     std::string getApiToken() const;
     std::string getJsonOutFile() const;

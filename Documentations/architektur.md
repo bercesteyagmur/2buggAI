@@ -54,11 +54,12 @@ Parses CLI flags and options:
 - `--gdb` — run debugger (GDB / JDB / PDB depending on language)
 - `--valgrind` — run Valgrind memory checker
 - `--json-out <file>` — write full JSON report to file
+- `--detect-components` — only detect project components and exit
 - `--api-url`, `--api-token` — OpenAI endpoint configuration
 - Passthrough args forwarded to the target program
 
 ### 3.2 FileCollector
-Collects source files from a given path. Supports single-file and recursive/non-recursive directory modes. Returns list of file paths and include directories.
+Collects source files from a given path. Supports single-file and recursive/non-recursive directory modes. Returns list of file paths and include directories. Skips build/dependency folders (`node_modules`, `target`, `build`, `dist`, `.angular`, `.gradle`, `.git`, …) via `FileCollector::isBuildDirectory`.
 
 ### 3.3 LanguageDetector
 Detects the programming language from file extensions:
@@ -66,6 +67,13 @@ Detects the programming language from file extensions:
 - `.cpp`, `.cc`, `.cxx` → C++
 - `.py` → Python
 - `.java` → Java
+
+`detectComponents(root)` splits a project folder into components (`path`, `role`, `languages`, `build`, `framework`, `version`):
+- **db**: `postgres`/`mysql` images in `compose.yml`/`docker-compose.yml`, else folders with loose `*.sql`
+- **backend**: each folder with `pom.xml`/`build.gradle(.kts)` (nested modules), Spring Boot, Java version from pom/gradle
+- **frontend**: `package.json` with Angular or React (version from the dependency)
+
+`printComponentTable()` prints them as `PATH | ROLE | LANGUAGES | BUILD | FRAMEWORK | VERSION`; the JSON report contains them as `components`.
 
 ### 3.4 Compiler
 Handles compilation per language:

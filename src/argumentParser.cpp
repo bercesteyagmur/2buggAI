@@ -56,6 +56,9 @@ void ArgumentParser::parse(int argc, char* argv[]){
             else if (arg == "--runtime") {
                 runtimeChecks = true;
             }
+            else if (arg == "--detect-components") {
+                detectComponents = true;
+            }
             else if (arg == "--api-url") {
                 if (i + 1 >= argc) throw std::invalid_argument("Expected url after " + arg);
                 apiUrl = argv[++i];
@@ -89,7 +92,7 @@ void ArgumentParser::parse(int argc, char* argv[]){
             throw std::invalid_argument("The specified path does not exist: " + targetPath);
         }
 
-        if (fixDescription.empty()) {
+        if (fixDescription.empty() && !detectComponents) {
             throw std::invalid_argument("Fix description is required.");
         }
     }
@@ -117,6 +120,7 @@ void ArgumentParser::parse(int argc, char* argv[]){
     bool ArgumentParser::isGdbUsed() const { return useGdb; }
     bool ArgumentParser::isValgrindUsed() const { return useValgrind; }
     bool ArgumentParser::isRuntimeUsed() const { return runtimeChecks; }
+    bool ArgumentParser::isDetectComponents() const { return detectComponents; }
     std::string ArgumentParser::getApiUrl() const { return apiUrl; }
     std::string ArgumentParser::getApiToken() const { return apiToken; }
     std::string ArgumentParser::getJsonOutFile() const { return jsonOutFile; }
@@ -147,6 +151,7 @@ void ArgumentParser::parse(int argc, char* argv[]){
         std::cout << "  --valgrind          Nutze Valgrind für Memory-Check\n";
         std::cout << "  --runtime           PHP/JS: Tests mit Xdebug / Node Stacktraces ausführen\n";
         std::cout << "  --json-out <file>   Speichere JSON-Report in Datei\n";
+        std::cout << "  --detect-components Nur Komponenten (DB/Backend/Frontend) erkennen und beenden\n";
         std::cout << "  --                  Argumente nach -- werden an das Programm übergeben\n";
         std::cout << "  -h, --help          Zeige diese Hilfe\n\n";
     }

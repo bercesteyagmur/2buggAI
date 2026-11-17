@@ -276,6 +276,7 @@ int WebPipeline::run(const WebPipelineOptions& options, const std::vector<std::s
             json report;
             report["target"] = targetPath;
             report["languages"] = std::vector<std::string>(languages.begin(), languages.end());
+            report["components"] = LanguageDetector::detectComponents(targetPath);
             report["steps"] = json::array();
             for (const auto& s : allSteps) {
                 report["steps"].push_back({{"name", s.name}, {"command", s.command}, {"exit_code", s.result.exit_code}});
@@ -405,6 +406,7 @@ int WebPipeline::run(const WebPipelineOptions& options, const std::vector<std::s
     report["target"] = targetPath;
     report["fix_description"] = options.fixDescription;
     report["languages"] = std::vector<std::string>(languages.begin(), languages.end());
+    report["components"] = LanguageDetector::detectComponents(targetPath);
     report["steps"] = json::array();
     for (const auto& s : allSteps) {
         report["steps"].push_back({
