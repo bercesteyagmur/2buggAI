@@ -16,6 +16,12 @@ class ArgumentParser {
         bool useValgrind{false};
         bool runtimeChecks{false};
         bool detectComponents{false};
+        std::string stackMode{"auto"};   // auto | fullstack | legacy
+        bool noPdf{false};               // --no-pdf
+        bool noPdfCombined{false};       // --no-pdf-combined
+        bool pdfPerIteration{false};     // --pdf-per-iteration
+        std::string pdfDir;              // --pdf-dir <dir>
+        int runTimeoutSec{120};          // --run-timeout <sec>, 0 = no limit
         std::string apiUrl;
         std::string apiToken;
         std::string jsonOutFile;
@@ -35,6 +41,12 @@ class ArgumentParser {
     bool isValgrindUsed() const;
     bool isRuntimeUsed() const;
     bool isDetectComponents() const;
+    std::string getStackMode() const;
+    bool isPdfDisabled() const;
+    bool isPdfCombinedDisabled() const;
+    bool isPdfPerIteration() const;
+    std::string getPdfDir() const;
+    int getRunTimeoutSec() const;
     std::string getApiUrl() const;
     std::string getApiToken() const;
     std::string getJsonOutFile() const;
