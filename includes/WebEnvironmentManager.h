@@ -34,7 +34,6 @@ public:
     static std::string typeCheckCommand(const std::string& projectPath);
     static std::string testCommand(const std::string& projectPath);
     static std::string detectPackageManager(const std::string& projectPath);
-    static bool commandExists(const std::string& command);
     static SetupStep runStep(const std::string& name, const std::string& projectPath, const std::string& command);
 
 private:
@@ -52,8 +51,6 @@ private:
 
     static std::string readEnvValue(const std::string& envFile, const std::string& key);
     static void writeEnvValue(const std::string& envFile, const std::string& key, const std::string& value);
-    static SetupStep runStep(const std::string& name, const std::string& projectPath, const std::string& command);
-    static bool aptInstall(const std::vector<std::string>& packages);
 };
 
 #endif //INC_2BUGGAI_WEBENVIRONMENTMANAGER_H
