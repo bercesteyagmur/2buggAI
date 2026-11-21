@@ -16,8 +16,9 @@ struct Component {
     std::map<std::string, int> languages;
     std::string build, framework, version;
     std::string service;  // compose service name (docker components), else ""
+    bool healthcheck = false;  // compose service has a healthcheck (docker compose up --wait is useful)
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Component, path, role, languages, build, framework, version, service)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Component, path, role, languages, build, framework, version, service, healthcheck)
 
 class LanguageDetector {
 private:

@@ -192,6 +192,8 @@ def answer(scenario, role, n, user_prompt):
         return 200, chat_response("## Summary\nMissing semicolon.\n\n## Severity\nlow\n")
 
     if role == "debugger":
+        if scenario == "auth401":
+            return 401, {"error": {"message": "Incorrect API key provided: fake-gemini-key-AAAA", "type": "invalid_request_error"}}
         if scenario == "badjson" and n == 1:
             return 200, chat_response("Sorry, I cannot produce JSON right now.")
         if scenario == "length" and n == 1:
@@ -238,6 +240,8 @@ def answer(scenario, role, n, user_prompt):
                                               "summary": "Root cause fixed."}))
 
     if role == "verifier":
+        if scenario == "verifier503":
+            return 503, {"error": {"message": "Service Unavailable", "type": "server_error"}}
         if scenario == "report" and error_name(user_prompt) == "wrong_data_type":
             return 200, chat_response(json.dumps({
                 "confirmed": False,

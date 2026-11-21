@@ -105,42 +105,44 @@ static std::string firstCapture(const std::string& text, const std::vector<std::
 
 // Services of a compose file (no YAML library: the "services:" block by indentation).
 // Infrastructure images become db / queue / search / storage / proxy components, a service with
-// "build:" is the project's own application ("app"). Other services are ignored.
-static std::vector<Component> composeServices(const std::string& text) {
-    static const std::vector<std::pair<std::string, std::string>> infra = {
-        {"postgres", "db"}, {"mysql", "db"}, {"redis", "db"}, {"elasticsearch", "search"},
-        {"rabbitmq", "queue"}, {"minio", "storage"}, {"nginx", "proxy"}};
-    std::vector<Component> out;
-    std::istringstream in(text);
-    bool inServices = false;
-    size_t serviceIndent = 0;
+// "build:" (or named app / webui / worker) is the project's own application ("app"). A service that
+// depends_on an application service, directly or through other services ("ready", init and wait
+// helpers), is not infrastructure: starting it would start the application too. Other services
+// are ignored.
+namespace {
+struct ComposeService {
     std::string name, image;
-    bool build = false;
+    bool build = false, healthcheck = false;
+    std::vector<std::string> dependsOn;
+};
+
+std::string unquote(std::string v) {
+    const size_t hash = v.find(" #");
+    if (hash != std::string::npos) v.resize(hash);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\r' || v.back() == '"' || v.back() == '\'')) v.pop_back();
+    while (!v.empty() && (v.front() == ' ' || v.front() == '"' || v.front() == '\'')) v.erase(0, 1);
+    return v;
+}
+
+bool appLikeName(const std::string& n) {
+    return n == "app" || n == "webui" || n == "web-ui" || n == "worker"
+        || (n.size() > 6 && n.compare(n.size() - 6, 6, "worker") == 0);
+}
+
+std::vector<ComposeService> parseCompose(const std::string& text) {
+    std::vector<ComposeService> out;
+    std::istringstream in(text);
+    bool inServices = false, inDepends = false;
+    size_t serviceIndent = 0, propIndent = 0, dependsChildIndent = 0;
+    bool open = false;
+    ComposeService cur;
     auto flush = [&] {
-        if (!name.empty()) {
-            std::string lowered = image;
-            std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
-            if (build) {
-                out.push_back({"", "app", {}, "docker", name, "", name});
-            } else {
-                for (const auto& [kind, role] : infra) {
-                    if (lowered.find(kind) == std::string::npos) continue;
-                    const size_t colon = lowered.rfind(':');
-                    const bool tagged = colon != std::string::npos && lowered.find('/', colon) == std::string::npos;
-                    out.push_back({"", role, {}, "docker", kind, tagged ? lowered.substr(colon + 1) : "", name});
-                    break;
-                }
-            }
-        }
-        name.clear(); image.clear(); build = false;
+        if (open) out.push_back(cur);
+        cur = ComposeService{};
+        open = inDepends = false;
+        propIndent = dependsChildIndent = 0;
     };
-    auto unquote = [](std::string v) {
-        const size_t hash = v.find(" #");
-        if (hash != std::string::npos) v.resize(hash);
-        while (!v.empty() && (v.back() == ' ' || v.back() == '\r' || v.back() == '"' || v.back() == '\'')) v.pop_back();
-        while (!v.empty() && (v.front() == ' ' || v.front() == '"' || v.front() == '\'')) v.erase(0, 1);
-        return v;
-    };
+    auto addDepends = [&](const std::string& v) { const std::string d = unquote(v); if (!d.empty()) cur.dependsOn.push_back(d); };
     for (std::string line; std::getline(in, line);) {
         const size_t indent = line.find_first_not_of(" \t");
         if (indent == std::string::npos || line[indent] == '#') continue;
@@ -156,16 +158,90 @@ static std::vector<Component> composeServices(const std::string& text) {
         if (indent == serviceIndent) {
             flush();
             const size_t colon = body.find(':');
-            if (colon != std::string::npos) name = unquote(body.substr(0, colon));
-        } else if (body.rfind("image:", 0) == 0) {
-            image = unquote(body.substr(6));
-        } else if (body.rfind("build:", 0) == 0) {
-            build = true;
+            if (colon != std::string::npos) { cur.name = unquote(body.substr(0, colon)); open = true; }
+            continue;
+        }
+        if (!open) continue;
+        if (propIndent == 0) propIndent = indent;
+        if (indent <= propIndent) {
+            if (inDepends && body.rfind("- ", 0) == 0) { addDepends(body.substr(2)); continue; }   // list at the key's indent
+            inDepends = false;
+            if (body.rfind("image:", 0) == 0) cur.image = unquote(body.substr(6));
+            else if (body.rfind("build:", 0) == 0) cur.build = true;
+            else if (body.rfind("healthcheck:", 0) == 0) cur.healthcheck = true;
+            else if (body.rfind("depends_on:", 0) == 0) {
+                const std::string rest = unquote(body.substr(11));
+                inDepends = true;
+                dependsChildIndent = 0;
+                if (!rest.empty() && rest.front() == '[') {          // depends_on: [db, app]
+                    std::string item;
+                    for (char c : rest.substr(1)) {
+                        if (c == ',' || c == ']') { addDepends(item); item.clear(); } else item += c;
+                    }
+                    inDepends = false;
+                }
+            }
+        } else if (inDepends) {
+            if (dependsChildIndent == 0) dependsChildIndent = indent;
+            if (body.rfind("- ", 0) == 0) addDepends(body.substr(2));     // - db
+            else if (indent == dependsChildIndent) {                        // db:  (condition: below)
+                const size_t colon = body.find(':');
+                if (colon != std::string::npos) addDepends(body.substr(0, colon));
+            }
         }
     }
     flush();
     return out;
 }
+
+std::vector<Component> composeServices(const std::string& text) {
+    static const std::vector<std::pair<std::string, std::string>> infra = {
+        {"postgres", "db"}, {"mysql", "db"}, {"redis", "db"}, {"elasticsearch", "search"},
+        {"rabbitmq", "queue"}, {"minio", "storage"}, {"nginx", "proxy"}};
+    const std::vector<ComposeService> services = parseCompose(text);
+
+    std::set<std::string> apps;
+    for (const auto& s : services) if (s.build || appLikeName(s.name)) apps.insert(s.name);
+    auto reachesApp = [&](const std::string& start) {
+        std::set<std::string> seen;
+        std::vector<std::string> todo = {start};
+        while (!todo.empty()) {
+            const std::string n = todo.back();
+            todo.pop_back();
+            for (const auto& s : services) {
+                if (s.name != n) continue;
+                for (const auto& d : s.dependsOn) {
+                    if (apps.count(d)) return true;
+                    if (seen.insert(d).second) todo.push_back(d);
+                }
+            }
+        }
+        return false;
+    };
+
+    std::vector<Component> out;
+    for (const auto& s : services) {
+        if (apps.count(s.name)) {
+            Component c{"", "app", {}, "docker", s.name, "", s.name};
+            out.push_back(c);
+            continue;
+        }
+        if (reachesApp(s.name)) continue;                               // helper of the application, not infrastructure
+        std::string lowered = s.image;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
+        for (const auto& [kind, role] : infra) {
+            if (lowered.find(kind) == std::string::npos) continue;
+            const size_t colon = lowered.rfind(':');
+            const bool tagged = colon != std::string::npos && lowered.find('/', colon) == std::string::npos;
+            Component c{"", role, {}, "docker", kind, tagged ? lowered.substr(colon + 1) : "", s.name};
+            c.healthcheck = s.healthcheck;
+            out.push_back(c);
+            break;
+        }
+    }
+    return out;
+}
+} // namespace
 
 std::vector<Component> LanguageDetector::detectComponents(const std::string& root) {
     namespace fs = std::filesystem;

@@ -52,6 +52,8 @@ struct VerifyOutcome {
     bool confirmed = false;
     std::string reason;
     std::vector<std::string> remaining_issues;
+    bool skipped = false;              // Verifier unreachable: the fix was not rejected, the build decides
+    std::string note;
 };
 
 struct FixResult {
@@ -70,6 +72,11 @@ struct FixResult {
     // The same request would be rejected the same way (path not in the request, no change):
     // the fix loop stops for this error instead of paying for more attempts.
     bool retry_pointless = false;
+    // A model call failed for good: the fix loop stops completely (no more tokens spent).
+    // abort_code is the exit code: 2 = wrong key / model name (HTTP 401/403/404, like a missing
+    // pipeline configuration), 3 = model unreachable after all retries.
+    int abort_code = 0;
+    std::string abort_reason;
 };
 
 // Parses the explanation fields of a Debugger answer (raw model text, JSON may be wrapped in

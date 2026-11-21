@@ -639,7 +639,11 @@ void writeResult(Section& section, const ojson& fix, const ojson* attempt, const
             addField(section, "Reviewer", pipeline ? tr("keine gültige Antwort", "no valid answer")
                                                    : tr("nicht ausgeführt (Einzelmodell-Modus)", "not run (single model mode)"), S_MUTED);
         }
-        if (flag(verification, "ran")) {
+        if (flag(verification, "skipped")) {
+            addField(section, "Verifier", str(verification, "note").empty()
+                         ? tr("nicht erreichbar, Fix ohne Verifier geprüft", "unreachable, fix checked without the Verifier")
+                         : str(verification, "note"), S_RED);
+        } else if (flag(verification, "ran")) {
             std::string text = flag(verification, "confirmed") ? tr("bestätigt", "confirmed") : tr("abgelehnt", "rejected");
             if (!str(verification, "reason").empty()) text += " - " + str(verification, "reason");
             addField(section, "Verifier", text, flag(verification, "confirmed") ? S_TEXT : S_RED);

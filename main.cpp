@@ -749,6 +749,7 @@ int main(int argc, char** argv) {
             }
         };
 
+        int llmAbort = 0;  // exit code when a model call failed for good (see FixResult::abort_code)
         ErrorDetection::Result detection = detectNow(buildFailed, runPtr);
         auto detectedErrors = detection.errors;
 
@@ -909,7 +910,7 @@ int main(int argc, char** argv) {
         };
 
         int round = 0;
-        while (round < MAX_ROUNDS) {
+        while (round < MAX_ROUNDS && !llmAbort) {
             // pick the easiest error we have not given up on
             std::string current;
             for (const auto& e : detectedErrors)
@@ -1002,6 +1003,13 @@ int main(int argc, char** argv) {
                 fix_req.previous_attempts = history;
 
                 FixResult fix_res = fixClient.fix_code(fix_req);
+                if (fix_res.abort_code != 0) {
+                    std::cerr << "\n[ABBRUCH] " << fix_res.abort_reason
+                              << "\nDer Fix-Loop wird beendet, es werden keine weiteren Versuche gestartet.\n\n";
+                    fixReport.addAttempt(reportId, attempt, fix_res, "", false, false, {}, {});
+                    llmAbort = fix_res.abort_code;
+                    break;
+                }
                 if (!fix_res.success) {
                     fixReport.addAttempt(reportId, attempt, fix_res, "", false, false, {}, {});
                     history.push_back(FixHistory::describeAttempt(attempt, fix_res.file_path, fix_res.explanation.fix,
@@ -1151,6 +1159,7 @@ int main(int argc, char** argv) {
             }
 
             fixReport.finishError(reportId, fixed);
+            if (llmAbort) break;
             if (!fixed) {
                 std::cerr << "Could not fix error: " << current << "\n";
                 giveUp.push_back(current);  // prevent infinite retries on same error
@@ -1304,7 +1313,7 @@ int main(int argc, char** argv) {
                     pdfExporter.exportJson(final_json.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace), "", pdfName);
                 }
             }
-            return 0;
+            return llmAbort;
         }
 
         std::cerr << "OpenAI HTTP " << r.http_status << "\n" << r.raw_json << "\n";

@@ -571,6 +571,21 @@ FixResult failed_fix(const std::string& reason) {
     return failed_fix(FixResult{}, reason);
 }
 
+// A model call that failed for good ends the whole fix loop: HTTP 401/403/404 (wrong key or model
+// name, exit 2 like a missing pipeline configuration) or no answer after all retries (exit 3).
+// Returns true and fills result when that is the case.
+bool abort_on(const LlmProvider& model, const LlmResponse& resp, FixResult& result) {
+    if (!resp.permanent && !resp.unreachable) return false;
+    const std::string who = model.role() + " " + model.label();
+    result.abort_code = resp.permanent ? 2 : 3;
+    result.abort_reason = resp.permanent
+        ? who + ": " + resp.error + " - API-Key und Modellname von '" + model.provider() + "' prüfen"
+        : who + " nicht erreichbar (" + resp.error + ") - Verbindung und Anbieter-Status prüfen";
+    result.success = false;
+    result.failure_reason = result.abort_reason;
+    return true;
+}
+
 } // namespace
 
 FixResult OpenAIClient::fix_code_single(const FixRequest& req) const {
@@ -580,7 +595,9 @@ FixResult OpenAIClient::fix_code_single(const FixRequest& req) const {
     LlmResponse resp = fixer_.chat(FIX_INSTRUCTIONS, fix_input(req), DEBUGGER_MAX_TOKENS);
     if (!resp.ok) {
         std::cout << "  " << tag << " " << resp.error << "\n";
-        return failed_fix("Modellaufruf fehlgeschlagen: " + resp.error);
+        FixResult failed = failed_fix("Modellaufruf fehlgeschlagen: " + resp.error);
+        abort_on(fixer_, resp, failed);
+        return failed;
     }
 
     const RequestFile* target = nullptr;
@@ -602,7 +619,9 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
     LlmResponse resp = debugger_.chat(FIX_INSTRUCTIONS, fixInput, DEBUGGER_MAX_TOKENS);
     if (!resp.ok) {
         std::cout << "  " << dbgTag << " " << resp.error << "\n";
-        return failed_fix("Debugger: Modellaufruf fehlgeschlagen: " + resp.error);
+        FixResult failed = failed_fix("Debugger: Modellaufruf fehlgeschlagen: " + resp.error);
+        abort_on(debugger_, resp, failed);
+        return failed;
     }
 
     FixResult fix;
@@ -630,7 +649,9 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
     resp = reviewer_.chat(REVIEWER_INSTRUCTIONS, review_input(req, files, *target, diff), REVIEW_MAX_TOKENS);
     if (!resp.ok) {
         std::cout << "  " << revTag << " " << resp.error << "\n";
-        return failed_fix(fix, "Reviewer: Modellaufruf fehlgeschlagen: " + resp.error);
+        FixResult failed = failed_fix(fix, "Reviewer: Modellaufruf fehlgeschlagen: " + resp.error);
+        abort_on(reviewer_, resp, failed);
+        return failed;
     }
     Review review = parse_review(resp.text);
     if (!review.valid) {
@@ -658,7 +679,9 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
         resp = debugger_.chat(FIX_INSTRUCTIONS, revisionInput, DEBUGGER_MAX_TOKENS);
         if (!resp.ok) {
             std::cout << "  [Debugger] " << resp.error << "\n";
-            return failed_fix(fix, "Reviewer fordert Änderungen; Überarbeitung fehlgeschlagen: " + resp.error);
+            FixResult failed = failed_fix(fix, "Reviewer fordert Änderungen; Überarbeitung fehlgeschlagen: " + resp.error);
+            abort_on(debugger_, resp, failed);
+            return failed;
         }
         FixResult revised;
         if (!parse_fix(resp.text, files, "[Debugger]", revised, target)) {
@@ -682,7 +705,9 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
         resp = reviewer_.chat(REVIEWER_INSTRUCTIONS, review_input(req, files, *target, diff), REVIEW_MAX_TOKENS);
         if (!resp.ok) {
             std::cout << "  [Reviewer] " << resp.error << "\n";
-            return failed_fix(fix, "Reviewer: Modellaufruf fehlgeschlagen: " + resp.error);
+            FixResult failed = failed_fix(fix, "Reviewer: Modellaufruf fehlgeschlagen: " + resp.error);
+            abort_on(reviewer_, resp, failed);
+            return failed;
         }
         review = parse_review(resp.text);
         if (!review.valid) {
@@ -716,7 +741,17 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
     resp = verifier_.chat(VERIFIER_INSTRUCTIONS, verifyInput, REVIEW_MAX_TOKENS);
     if (!resp.ok) {
         std::cout << "  " << verTag << " " << resp.error << "\n";
-        return failed_fix(fix, "Verifier: Modellaufruf fehlgeschlagen: " + resp.error);
+        if (resp.unreachable) {
+            // Temporary outage: do not throw the fix away, the build / re-run that follows is the check
+            fix.verification.skipped = true;
+            fix.verification.note = "Verifier nicht erreichbar, Fix ohne Verifier geprüft (" + resp.error + ")";
+            std::cout << "  " << verTag << " WARNUNG: Verifier nicht erreichbar, Fix ohne Verifier geprüft\n";
+            fix.success = true;
+            return fix;
+        }
+        FixResult failed = failed_fix(fix, "Verifier: Modellaufruf fehlgeschlagen: " + resp.error);
+        abort_on(verifier_, resp, failed);
+        return failed;
     }
     json verdict = parse_agent_json(resp.text);
     if (verdict.is_null() || !verdict.contains("confirmed") || !verdict["confirmed"].is_boolean()) {

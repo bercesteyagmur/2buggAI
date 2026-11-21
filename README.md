@@ -205,7 +205,7 @@ If a Java/Kotlin backend or an Angular/React frontend is detected (PHP projects 
 
 | Component | Steps |
 |-----------|-------|
-| `db` (compose) | `docker compose up -d --wait`, skipped if the DB containers already run |
+| infrastructure (compose: `db` / `queue` / `search` / `storage` / `proxy`) | `docker compose up -d [--wait] --no-deps <services>` for the infrastructure services only (`--wait` when one has a healthcheck), skipped if they already run. Own applications (`build:`, or named app / webui / worker) and every service that `depends_on` one of them, directly or indirectly (`ready`, init / wait helpers), are not started and not listed as infrastructure |
 | `backend` | JDK from the detected Java version (`/usr/lib/jvm/java-<v>-openjdk-*`, else `apt install openjdk-<v>-jdk-headless`), then `./mvnw` / `mvn -B package -DskipTests` or `./gradlew` / `gradle build -x test`; sub-modules without their own wrapper are built by the parent. The analysis reuses this build (no second `clean install`); a Spring Boot jar is started for at most 60 s, a timeout counts as "server running". The old Java path (`Compiler`) also prefers `mvnw` and installs `maven` via apt if neither exists |
 | `frontend` | `npm ci` (`npm install` without `package-lock.json`), then `npm run build` |
 
@@ -216,6 +216,14 @@ If a Java/Kotlin backend or an Angular/React frontend is detected (PHP projects 
 ### TypeScript / Angular / SQL error patterns
 
 `ToolOutputParser` reads `tsc` (`file.ts(12,5): error TS2322`, `file.ts:12:5 - error TS…`), Angular CLI builds (`Error: ` prefix, `NG…` template codes, colour codes, esbuild `✘ [ERROR] …` with the location on the next lines), psql (`psql:file.sql:2: ERROR: …`) and Flyway (`Message` / `Location` / `Line` of a failed migration). Checklist entries: `ng_template_error`, `ng_build_failed`, `js_module_not_found` (Node `MODULE_NOT_FOUND`), `pg_object_not_found` (`relation "x" does not exist`, SQLSTATE 42P01/42703), `pg_syntax_error`, `flyway_checksum_mismatch`, `flyway_migration_failed`, `liquibase_*` and, for Java, `incompatible_types_java`. `password authentication failed` stays an environment problem (`env_db_authentication`).
+
+### Model failures in the fix loop
+
+- HTTP 401 / 403 / 404 from the Debugger, Reviewer, Verifier (or the single fix model) are permanent: the fix loop stops at once with `[ABBRUCH] <role> <provider/model>: HTTP 401 … - API-Key und Modellname … prüfen`, the reports are still written, exit code `2` (like a missing pipeline configuration).
+- Debugger or Reviewer unreachable after all retries (429 / 5xx / timeout / network): the loop stops with a clear message, exit code `3`.
+- Verifier unreachable after all retries: the fix is **not** discarded. `Verifier nicht erreichbar, Fix ohne Verifier geprüft` is printed, the fix is applied and the following build / re-run is the check. The note is in the JSON report (`verification.skipped`, `verification.note`) and the PDF.
+- Reviewer and Verifier calls time out after 60 s, the Debugger after 180 s.
+- Applies to the Java / C / C++ / Python single-target flow in `main.cpp`; the stack and PHP pipelines are unchanged.
 
 ### Python environment management
 

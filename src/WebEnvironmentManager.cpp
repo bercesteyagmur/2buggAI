@@ -633,7 +633,9 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
                 services.push_back(d.service);
         }
         std::string list, quoted;
+        bool waitHealthy = false;   // --wait only pays off when a started service has a healthcheck
         for (const auto& s : services) { list += (list.empty() ? "" : ", ") + s; quoted += " " + ShellQuote::quote(s); }
+        for (const auto& d : components) waitHealthy = waitHealthy || (isInfra(d) && d.path == c.path && d.healthcheck);
 
         const std::string running = readCommandOutput("cd " + ShellQuote::quote(dir)
             + " && docker compose ps --status running --format '{{.Service}}' 2>/dev/null");
@@ -646,7 +648,7 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
             add(fixedStep("infra " + c.path + ": läuft bereits (" + list + ")", "docker compose ps", true, running));
         } else {
             add(runStep("infra " + c.path + ": docker compose up (" + list + ")", dir,
-                        "docker compose up -d --wait" + quoted));
+                        std::string("docker compose up -d ") + (waitHealthy ? "--wait " : "") + "--no-deps" + quoted));
         }
     }
 

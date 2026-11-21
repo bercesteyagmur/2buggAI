@@ -22,6 +22,7 @@ namespace {
 
 constexpr int MAX_HTTP_ATTEMPTS = 4;       // 1 Versuch + 3 Retries bei 429/5xx/Netzwerkfehler
 constexpr long HTTP_TIMEOUT_SEC = 180;     // Thinking-Modelle brauchen teils deutlich > 60s
+constexpr long CHECK_TIMEOUT_SEC = 60;     // Reviewer and Verifier only judge a diff, the Debugger may think longer
 
 size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* s = static_cast<std::string*>(userdata);
@@ -319,7 +320,8 @@ LlmResponse LlmProvider::chat(const std::string& system_prompt,
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS,    payload.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &body);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT,       HTTP_TIMEOUT_SEC);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT,
+                         (role_ == "Reviewer" || role_ == "Verifier") ? CHECK_TIMEOUT_SEC : HTTP_TIMEOUT_SEC);
 
         CURLcode code = curl_easy_perform(curl);
         long status = 0;
@@ -346,7 +348,10 @@ LlmResponse LlmProvider::chat(const std::string& system_prompt,
 
         usage.failed++;
         out.error = reason;
-        if (attempt == MAX_HTTP_ATTEMPTS) return out;
+        if (attempt == MAX_HTTP_ATTEMPTS) {
+            out.unreachable = true;
+            return out;
+        }
 
         long delay = 1L << (attempt - 1);  // 1s, 2s, 4s
         if (retry_after > 0) delay = std::min<long>(static_cast<long>(retry_after), 30);
@@ -361,6 +366,7 @@ LlmResponse LlmProvider::chat(const std::string& system_prompt,
     if (out.http_status < 200 || out.http_status >= 300) {
         usage.failed++;
         out.error = "HTTP " + std::to_string(out.http_status) + ": " + redact(apiErrorMessage(body), cfg_.api_key);
+        out.permanent = out.http_status == 401 || out.http_status == 403 || out.http_status == 404;
         return out;
     }
 
