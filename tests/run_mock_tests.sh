@@ -167,12 +167,14 @@ check missing "Exit-Code 2"                test "$RC" -eq 2
 
 echo "== detect-components: DB/Backend/Frontend ohne LLM"
 C="$WORK/comp"; mkdir -p "$C/api/target" "$C/ui/node_modules/x"
-printf 'services:\n  db:\n    image: postgres:16\n' > "$C/compose.yml"
+printf 'services:\n  db:\n    image: postgres:16\n  search:\n    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0\n  mq:\n    image: "rabbitmq:3-management"\n  files:\n    image: minio/minio\n  cache:\n    image: redis\n  web:\n    image: nginx:1.27\n  app:\n    build: ./api\n    depends_on: [db]\n  ocrworker:\n    build:\n      context: .\n    image: ocr:latest\n' > "$C/compose.yml"
 printf '<project>spring-boot<java.version>21</java.version></project>' > "$C/api/pom.xml"; touch "$C/api/target/X.java"
 printf '{"dependencies":{"@angular/core":"^18.0.0"}}' > "$C/ui/package.json"; touch "$C/ui/node_modules/x/i.ts"
 COMP_OUT="$(env -i PATH="$PATH" "$BUGGY" "$C" --detect-components --json-out "$WORK/comp.json" 2>&1)"
 check comp "Tabelle: Spring Boot java 21"  bash -c "grep -qE '^api +\| backend +\| - +\| maven +\| spring-boot +\| java 21' <<<\"\$0\"" "$COMP_OUT"
 check comp "Tabelle: postgres 16"          bash -c "grep -qE '^\. +\| db .*postgres +\| 16' <<<\"\$0\"" "$COMP_OUT"
+check comp "Tabelle: search/queue/storage/proxy" bash -c "grep -qE '^\. +\| search .*elasticsearch +\| 8.11.0' <<<\"\$0\" && grep -qE '^\. +\| queue .*rabbitmq +\| 3-management' <<<\"\$0\" && grep -qE '^\. +\| storage .*minio' <<<\"\$0\" && grep -qE '^\. +\| proxy .*nginx +\| 1.27' <<<\"\$0\"" "$COMP_OUT"
+check comp "Tabelle: app-Dienste (build:)"  bash -c "grep -qE '^\. +\| app .*\| app +\| -' <<<\"\$0\" && grep -qE '^\. +\| app .*\| ocrworker +\| -' <<<\"\$0\"" "$COMP_OUT"
 check comp "JSON: angular ohne node_modules" python3 -I -c "import json,sys; c={x['path']:x for x in json.load(open(sys.argv[1]))['components']}; sys.exit(0 if c['ui']['framework']=='angular' and c['ui']['languages']=={} else 1)" "$WORK/comp.json"
 
 echo "== Keys in keinem Log"

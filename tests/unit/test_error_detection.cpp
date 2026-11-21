@@ -104,11 +104,11 @@ TEST_CASE("detection: busy port and stopped Docker are environment problems with
 }
 
 TEST_CASE("detection: failed docker compose up lines make run errors follow-up errors") {
-    // main.cpp appends these lines from a failed "db ...: docker compose up" setup step
+    // main.cpp appends these lines from a failed "infra ...: docker compose up" setup step
     const std::string setup =
-        "[setup db .: docker compose up] Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+        "[setup infra .: docker compose up] Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
         "Is the docker daemon running?\n"
-        "[setup db .: docker compose up] Error response from daemon: driver failed programming external "
+        "[setup infra .: docker compose up] Error response from daemon: driver failed programming external "
         "connectivity: Bind for 0.0.0.0:5432 failed: port is already allocated\n";
     const auto r = detect("java", kMavenOk, false, kNoDatabase + setup, true);
     CHECK(contains(r.environment, "env_docker_not_running"));

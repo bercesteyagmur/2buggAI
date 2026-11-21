@@ -700,12 +700,12 @@ int main(int argc, char** argv) {
         ChecklistReader reader;
         auto checklist = reader.load();
 
-        // docker compose up failed in the setup (✗ db): keep its environment lines (Docker not
+        // docker compose up failed in the setup (✗ infra): keep its environment lines (Docker not
         // running, port already allocated) in the output, so they are reported as environment
         // problems and the run errors that follow (DB unreachable, ...) stay follow-up errors.
         std::string setupEnvLines;
         for (const auto& s : setupSteps) {
-            if (s.ok() || s.name.rfind("db ", 0) != 0) continue;
+            if (s.ok() || s.name.rfind("infra ", 0) != 0) continue;
             std::istringstream lines(s.result.output);
             for (std::string line; std::getline(lines, line);)
                 if (!ErrorDetection::environmentProblems(checklist, line, language).empty())

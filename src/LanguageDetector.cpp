@@ -102,6 +102,70 @@ static std::string firstCapture(const std::string& text, const std::vector<std::
     return "";
 }
 
+// Services of a compose file (no YAML library: the "services:" block by indentation).
+// Infrastructure images become db / queue / search / storage / proxy components, a service with
+// "build:" is the project's own application ("app"). Other services are ignored.
+static std::vector<Component> composeServices(const std::string& text) {
+    static const std::vector<std::pair<std::string, std::string>> infra = {
+        {"postgres", "db"}, {"mysql", "db"}, {"redis", "db"}, {"elasticsearch", "search"},
+        {"rabbitmq", "queue"}, {"minio", "storage"}, {"nginx", "proxy"}};
+    std::vector<Component> out;
+    std::istringstream in(text);
+    bool inServices = false;
+    size_t serviceIndent = 0;
+    std::string name, image;
+    bool build = false;
+    auto flush = [&] {
+        if (!name.empty()) {
+            std::string lowered = image;
+            std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
+            if (build) {
+                out.push_back({"", "app", {}, "docker", name, "", name});
+            } else {
+                for (const auto& [kind, role] : infra) {
+                    if (lowered.find(kind) == std::string::npos) continue;
+                    const size_t colon = lowered.rfind(':');
+                    const bool tagged = colon != std::string::npos && lowered.find('/', colon) == std::string::npos;
+                    out.push_back({"", role, {}, "docker", kind, tagged ? lowered.substr(colon + 1) : "", name});
+                    break;
+                }
+            }
+        }
+        name.clear(); image.clear(); build = false;
+    };
+    auto unquote = [](std::string v) {
+        const size_t hash = v.find(" #");
+        if (hash != std::string::npos) v.resize(hash);
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\r' || v.back() == '"' || v.back() == '\'')) v.pop_back();
+        while (!v.empty() && (v.front() == ' ' || v.front() == '"' || v.front() == '\'')) v.erase(0, 1);
+        return v;
+    };
+    for (std::string line; std::getline(in, line);) {
+        const size_t indent = line.find_first_not_of(" \t");
+        if (indent == std::string::npos || line[indent] == '#') continue;
+        const std::string body = line.substr(indent);
+        if (indent == 0) {
+            flush();
+            inServices = body.rfind("services:", 0) == 0;
+            serviceIndent = 0;
+            continue;
+        }
+        if (!inServices) continue;
+        if (serviceIndent == 0) serviceIndent = indent;
+        if (indent == serviceIndent) {
+            flush();
+            const size_t colon = body.find(':');
+            if (colon != std::string::npos) name = unquote(body.substr(0, colon));
+        } else if (body.rfind("image:", 0) == 0) {
+            image = unquote(body.substr(6));
+        } else if (body.rfind("build:", 0) == 0) {
+            build = true;
+        }
+    }
+    flush();
+    return out;
+}
+
 std::vector<Component> LanguageDetector::detectComponents(const std::string& root) {
     namespace fs = std::filesystem;
     std::vector<Component> components;
@@ -138,7 +202,7 @@ std::vector<Component> LanguageDetector::detectComponents(const std::string& roo
             std::replace(java.begin(), java.end(), '_', '.');
             components.push_back({path, "backend", {}, maven ? "maven" : "gradle",
                                   text.find("spring-boot") != std::string::npos ? "spring-boot" : "",
-                                  java.empty() ? "" : "java " + java});
+                                  java.empty() ? "" : "java " + java, ""});
         }
 
         if (has("package.json")) {
@@ -147,15 +211,14 @@ std::vector<Component> LanguageDetector::detectComponents(const std::string& roo
             const std::string react = firstCapture(pkg, {R"("react"\s*:\s*"([^"]+))"});
             const bool angular = has("angular.json") || !ng.empty();
             components.push_back({path, (angular || !react.empty()) ? "frontend" : "node", {}, "npm",
-                                  angular ? "angular" : react.empty() ? "" : "react", angular ? ng : react});
+                                  angular ? "angular" : react.empty() ? "" : "react", angular ? ng : react, ""});
         }
 
         for (const char* compose : {"compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml"}) {
             if (!has(compose)) continue;
-            const std::string text = readText(abs / compose);
-            static const std::regex image(R"(image:\s*['"]?[\w./-]*?(postgres|mysql)[\w./-]*(?::([\w.-]+))?)");
-            for (auto m = std::sregex_iterator(text.begin(), text.end(), image); m != std::sregex_iterator(); ++m) {
-                components.push_back({path, "db", {}, "docker", (*m)[1], (*m)[2]});
+            for (auto& c : composeServices(readText(abs / compose))) {
+                c.path = path;
+                components.push_back(c);
             }
         }
     }
@@ -166,7 +229,7 @@ std::vector<Component> LanguageDetector::detectComponents(const std::string& roo
         Component* owner = nullptr;
         for (auto& c : components) {
             const bool inside = c.path == "." || file.string().rfind(c.path + "/", 0) == 0;
-            if (c.role != "db" && inside && (!owner || c.path.size() > owner->path.size())) owner = &c;
+            if ((c.role == "backend" || c.role == "frontend" || c.role == "node") && inside && (!owner || c.path.size() > owner->path.size())) owner = &c;
         }
         const std::string lang = languageOf(file.string());
         if (owner) owner->languages[lang]++;
@@ -179,7 +242,7 @@ std::vector<Component> LanguageDetector::detectComponents(const std::string& roo
         if (composeDb) {
             for (auto& c : components) if (c.role == "db") c.languages["sql"] += count;
         } else {
-            components.push_back({dir, "db", {{"sql", count}}, "", "", ""});
+            components.push_back({dir, "db", {{"sql", count}}, "", "", "", ""});
         }
     }
     return components;

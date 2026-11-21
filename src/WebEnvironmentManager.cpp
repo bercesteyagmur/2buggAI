@@ -582,8 +582,15 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
                                                               const std::vector<Component>& components) {
     std::vector<SetupStep> steps;
     // run_capture streamt die Ausgabe schon live; nur nicht gestreamte Schritte (printOutput) hier ausgeben
+    // Stages run one after the other (infrastructure -> backend -> frontend): the first failing
+    // step stops everything that depends on it.
+    std::string failedStep, failedOutput;
     auto add = [&](const SetupStep& s, bool printOutput = false) {
         steps.push_back(s);
+        if (!s.ok() && failedStep.empty()) {
+            failedStep = s.name;
+            failedOutput = s.result.output.size() > 4000 ? s.result.output.substr(s.result.output.size() - 4000) : s.result.output;
+        }
         std::cout << (s.ok() ? "✓ " : "✗ ") << s.name << "\n";
         if (!s.ok() && printOutput) std::cout << s.result.output << "\n";
         return s.ok();
@@ -599,23 +606,47 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
     };
 
     std::cout << "\n╔══════════════════════════════════════════════════════════╗\n";
-    std::cout << "║  PROJECT SETUP (DB / Backend / Frontend)                 ║\n";
+    std::cout << "║  PROJECT SETUP (Infrastructure / Backend / Frontend)     ║\n";
     std::cout << "╚══════════════════════════════════════════════════════════╝\n";
 
-    // DB: pro Compose-Ordner einmal starten, außer alle DB-Images laufen dort schon
+    // Not built because a step before it failed. Failed, with the output of that step (so its
+    // environment problems still show up in the analysis of the dependent component).
+    auto skip = [&](const std::string& name, const fs::path& dir) {
+        SetupStep s = fixedStep(name + ": nicht gebaut (abhängig von '" + failedStep + "')", "", false,
+                                "Übersprungen: '" + failedStep + "' ist fehlgeschlagen.\n" + failedOutput);
+        s.dir = dir.string();
+        add(s);
+    };
+
+    // Infrastruktur (db / queue / search / storage / proxy): pro Compose-Ordner nur diese Dienste
+    // starten, nicht die eigenen Anwendungs-Container (die werden lokal gebaut und gestartet).
+    auto isInfra = [](const Component& c) {
+        return c.build == "docker" && !c.service.empty() && c.role != "app";
+    };
     std::set<std::string> composeDirs;
     for (const auto& c : components) {
-        if (c.role != "db" || c.build != "docker" || !composeDirs.insert(c.path).second) continue;
+        if (!isInfra(c) || !composeDirs.insert(c.path).second) continue;
         const std::string dir = dirOf(c).string();
+        std::vector<std::string> services;
+        for (const auto& d : components) {
+            if (isInfra(d) && d.path == c.path && std::find(services.begin(), services.end(), d.service) == services.end())
+                services.push_back(d.service);
+        }
+        std::string list, quoted;
+        for (const auto& s : services) { list += (list.empty() ? "" : ", ") + s; quoted += " " + ShellQuote::quote(s); }
+
         const std::string running = readCommandOutput("cd " + ShellQuote::quote(dir)
-            + " && docker compose ps --status running --format '{{.Image}}' 2>/dev/null");
-        const bool allRunning = std::all_of(components.begin(), components.end(), [&](const Component& d) {
-            return d.role != "db" || d.build != "docker" || d.path != c.path || running.find(d.framework) != std::string::npos;
-        });
+            + " && docker compose ps --status running --format '{{.Service}}' 2>/dev/null");
+        std::istringstream runningLines(running);
+        std::set<std::string> runningServices;
+        for (std::string line; std::getline(runningLines, line);) runningServices.insert(trim(line));
+        const bool allRunning = std::all_of(services.begin(), services.end(),
+                                            [&](const std::string& s) { return runningServices.count(s) > 0; });
         if (allRunning) {
-            add(fixedStep("db " + c.path + ": läuft bereits", "docker compose ps", true, running));
+            add(fixedStep("infra " + c.path + ": läuft bereits (" + list + ")", "docker compose ps", true, running));
         } else {
-            add(runStep("db " + c.path + ": docker compose up", dir, "docker compose up -d --wait"));
+            add(runStep("infra " + c.path + ": docker compose up (" + list + ")", dir,
+                        "docker compose up -d --wait" + quoted));
         }
     }
 
@@ -631,6 +662,7 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
             return &p != &c && p.role == "backend" && (p.path == "." || c.path.rfind(p.path + "/", 0) == 0);
         });
         if (parentBuilds && !hasWrapper) continue;
+        if (!failedStep.empty()) { skip("backend " + c.path, dir); continue; }
 
         // c.version ist "java 17" bzw. "java 1.8"
         std::string version = c.version.rfind("java ", 0) == 0 ? c.version.substr(5) : "";
@@ -660,6 +692,7 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
     for (const auto& c : components) {
         if (c.role != "frontend") continue;
         const std::string dir = dirOf(c).string();
+        if (!failedStep.empty()) { skip("frontend " + c.path, dir); continue; }
         if (!ensureNode(dir)) std::cerr << "Could not install Node.js\n";
 
         // npm ci braucht ein Lockfile

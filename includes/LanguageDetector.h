@@ -15,8 +15,9 @@ struct Component {
     std::string path, role;
     std::map<std::string, int> languages;
     std::string build, framework, version;
+    std::string service;  // compose service name (docker components), else ""
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Component, path, role, languages, build, framework, version)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Component, path, role, languages, build, framework, version, service)
 
 class LanguageDetector {
 private:
