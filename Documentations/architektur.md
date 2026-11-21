@@ -141,6 +141,8 @@ The tool maintains a persistent error checklist (`errorchecklist.txt`) with know
 
 New error categories discovered in AI responses are automatically appended to the checklist to improve future runs.
 
+`ToolOutputParser` also covers Angular CLI / esbuild build errors (`parseTsc`: `Error: ` prefix, `NG` codes, `✘ [ERROR]` plus location line) and psql / Flyway locations (`parseSql`). The `pg_*`, `flyway_*` and `liquibase_*` checklist entries are `general`, so they also apply to Spring startup output (language `java`).
+
 ### 3.12 ErrorCollector
 Sorts detected errors by difficulty (easy → medium → hard) so the auto-fix loop starts with the simplest problems first.
 

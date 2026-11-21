@@ -213,6 +213,10 @@ If a Java/Kotlin backend or an Angular/React frontend is detected (PHP projects 
 
 `.kt` / `.kts` files count as Kotlin and share the component (and the Java build/run flow, language `java`) with Java files; the component table shows e.g. `java:1 kotlin:1`. `build.gradle.kts` / `build.gradle` are detected as Gradle, the plugin `org.springframework.boot` as framework `spring-boot`. Gradle projects are built with `./gradlew` (when `gradle/wrapper/gradle-wrapper.jar` exists, no Gradle download and the JDK the build file asks for), otherwise with `gradle`. Kotlin compiler lines (`e: file:///…/Main.kt:4:22 Type mismatch …`, also the older `e: /…/Main.kt: (4, 22): …`) give file and line for the report and are classified by the `kotlin` entries of `errorchecklist.txt` (`kotlin_unresolved_reference`, `kotlin_type_mismatch`, `kotlin_no_applicable_candidate`, `kotlin_null_safety`, …). Test: case `kotlin` in `tests/run_mock_tests.sh` with `tests/fixtures/kotlin_sample` (a `gradlew` stand-in, no network).
 
+### TypeScript / Angular / SQL error patterns
+
+`ToolOutputParser` reads `tsc` (`file.ts(12,5): error TS2322`, `file.ts:12:5 - error TS…`), Angular CLI builds (`Error: ` prefix, `NG…` template codes, colour codes, esbuild `✘ [ERROR] …` with the location on the next lines), psql (`psql:file.sql:2: ERROR: …`) and Flyway (`Message` / `Location` / `Line` of a failed migration). Checklist entries: `ng_template_error`, `ng_build_failed`, `js_module_not_found` (Node `MODULE_NOT_FOUND`), `pg_object_not_found` (`relation "x" does not exist`, SQLSTATE 42P01/42703), `pg_syntax_error`, `flyway_checksum_mismatch`, `flyway_migration_failed`, `liquibase_*` and, for Java, `incompatible_types_java`. `password authentication failed` stays an environment problem (`env_db_authentication`).
+
 ### Python environment management
 
 For Python projects, the tool:

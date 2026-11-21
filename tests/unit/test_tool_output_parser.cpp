@@ -287,3 +287,53 @@ TEST_CASE("parser: kotlin compiler errors (K2 file URL and older format)") {
     CHECK(errors[3].line == 9);
     CHECK(ToolOutputParser::parseGeneric(out).size() == 4);
 }
+
+TEST_CASE("parser: Angular build errors (Error: prefix, NG codes, colour codes)") {
+    const std::string out =
+        "\x1B[91mError\x1B[39m: src/app/app.component.ts:12:5 - \x1B[91merror\x1B[39m TS2322: Type 'string' is not assignable to type 'number'.\n"
+        "src/app/app.component.html:3:5 - error NG8001: 'app-foo' is not a known element:\n";
+    const auto errors = ToolOutputParser::parseTsc(out);
+    REQUIRE(errors.size() == 2);
+    CHECK(errors[0].file == "src/app/app.component.ts");
+    CHECK(errors[0].line == 12);
+    CHECK(errors[0].message == "error TS2322: Type 'string' is not assignable to type 'number'.");
+    CHECK(errors[1].file == "src/app/app.component.html");
+    CHECK(errors[1].message.rfind("error NG8001:", 0) == 0);
+    CHECK(ToolOutputParser::parseTsc("Error: src/a.ts(7,3): error TS2304: Cannot find name 'x'.").size() == 1);
+}
+
+TEST_CASE("parser: esbuild style errors of Angular 17+ / vite take the location from the next lines") {
+    const std::string out =
+        "\xE2\x9C\x98 [ERROR] TS2322: Type 'string' is not assignable to type 'number'. [plugin angular-compiler]\n"
+        "\n"
+        "    src/app/app.component.ts:12:4:\n"
+        "      12 \xE2\x94\x82     x: number = \"a\";\n";
+    const auto errors = ToolOutputParser::parseTsc(out);
+    REQUIRE(errors.size() == 1);
+    CHECK(errors[0].file == "src/app/app.component.ts");
+    CHECK(errors[0].line == 12);
+    CHECK(errors[0].column == 4);
+    CHECK(errors[0].message == "error TS2322: Type 'string' is not assignable to type 'number'.");
+}
+
+TEST_CASE("parser: psql and Flyway locations of SQL errors") {
+    const auto psql = ToolOutputParser::parseSql("psql:db/002_orders.sql:2: ERROR:  syntax error at or near \"TABEL\"\n");
+    REQUIRE(psql.size() == 1);
+    CHECK(psql[0].file == "db/002_orders.sql");
+    CHECK(psql[0].line == 2);
+    CHECK(psql[0].severity == "error");
+    CHECK(psql[0].message == "syntax error at or near \"TABEL\"");
+
+    const std::string flyway =
+        "Migration V2__orders.sql failed\n"
+        "SQL State  : 42P01\n"
+        "Message    : ERROR: relation \"orders\" does not exist\n"
+        "Location   : db/migration/V2__orders.sql (/home/u/proj/target/classes/db/migration/V2__orders.sql)\n"
+        "Line       : 3\n"
+        "Statement  : insert into orders values (1)\n";
+    const auto fw = ToolOutputParser::parseSql(flyway);
+    REQUIRE(fw.size() == 1);
+    CHECK(fw[0].file == "/home/u/proj/target/classes/db/migration/V2__orders.sql");
+    CHECK(fw[0].line == 3);
+    CHECK(fw[0].message == "ERROR: relation \"orders\" does not exist");
+}

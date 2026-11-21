@@ -389,3 +389,15 @@ java | bean_property_mismatch | detect_from_output | bean_property_mismatch
 java | invalid_property_path | detect_from_output | invalid_property_path
 
 java | invalid_mapping | detect_from_output | invalid_mapping
+
+# ---------------- TypeScript / Angular / npm / PostgreSQL / Flyway / Liquibase gaps ----------------
+java | incompatible_types_java | detect_from_output | incompatible types, possible lossy conversion
+typescript | ng_template_error | detect_from_output | NG8001, NG8002, NG8003, NG8004, NG8007, NG8008, NG8009, is not a known element, Can't bind to
+typescript | ng_build_failed | detect_from_output | Application bundle generation failed, Browser application bundle generation failed
+javascript | js_module_not_found | detect_from_output | MODULE_NOT_FOUND, Require stack:
+general | pg_object_not_found | detect_from_output | 42P01, 42703, " does not exist
+general | pg_syntax_error | detect_from_output | syntax error at or near
+general | flyway_checksum_mismatch | detect_from_output | Migration checksum mismatch
+general | flyway_migration_failed | detect_from_output | FlywayMigrateException, Detected failed migration
+general | liquibase_validation_failed | detect_from_output | liquibase.exception.ValidationFailedException
+general | liquibase_migration_failed | detect_from_output | liquibase.exception.MigrationFailedException, Migration failed for changeset
