@@ -59,7 +59,8 @@ general | unrecognized_runtime_failure | ai_presume | -
 # Errors that only show up next to one of these are not fixed in code (see ErrorDetection).
 general | env_service_unreachable | environment | Connection refused, ECONNREFUSED, could not connect to server, postmaster is accepting, Communications link failure, Can't connect to MySQL server
 general | env_db_authentication | environment | password authentication failed, Access denied for user
-general | env_port_in_use | environment | Address already in use, EADDRINUSE
+general | env_port_in_use | environment | Address already in use, EADDRINUSE, was already in use, port is already allocated
+general | env_docker_not_running | environment | Cannot connect to the Docker daemon, Is the docker daemon running
 general | env_unknown_host | environment | UnknownHostException, Name or service not known, Temporary failure in name resolution, getaddrinfo ENOTFOUND, Could not resolve host
 general | env_command_not_found | environment | command not found
 
@@ -352,3 +353,13 @@ java | jdbc_driver_not_loaded | detect_from_output | jdbc_driver_not_loaded
 java | missing_driver_registration | detect_from_output | missing_driver_registration
 
 java | environment_service_unreachable | detect_from_output | environment_service_unreachable
+
+general | dependency_unreachable | detect_from_output | dependency_unreachable
+
+java | integration_test_environment_dependency | detect_from_output | integration_test_environment_dependency
+
+java | test_hang | detect_from_output | test_hang
+
+general | port_in_use | detect_from_output | port_in_use
+
+general | service_unreachable | detect_from_output | service_unreachable

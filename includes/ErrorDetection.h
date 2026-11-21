@@ -37,6 +37,7 @@ std::vector<std::string> environmentProblems(const std::vector<ErrorCategory>& c
                                              const std::string& output, const std::string& language);
 
 // One line for the user: what is wrong with the environment and what to do.
-std::string environmentHint(const std::string& name);
+// output (optional): the build/run output, used to name the busy port.
+std::string environmentHint(const std::string& name, const std::string& output = "");
 
 } // namespace ErrorDetection

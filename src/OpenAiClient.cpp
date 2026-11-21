@@ -327,6 +327,7 @@ bool parse_fix(const std::string& text, const std::vector<RequestFile>& files,
     if (!target) {
         std::cout << "  " << tag << " Verworfen: Pfad '" << out.file_path
                   << "' war nicht Teil des Requests\n";
+        out.retry_pointless = true;
         return false;
     }
     out.file_path = target->path;
@@ -584,7 +585,9 @@ FixResult OpenAIClient::fix_code_single(const FixRequest& req) const {
 
     const RequestFile* target = nullptr;
     if (!parse_fix(resp.text, request_files(req.source_code), tag, result, target)) {
-        return failed_fix("Ungültige Antwort des Modells (kein verwertbarer Fix)");
+        FixResult failed = failed_fix("Ungültige Antwort des Modells (kein verwertbarer Fix)");
+        failed.retry_pointless = result.retry_pointless;
+        return failed;
     }
     if (!result.success) result.failure_reason = "Modell meldet success=false";
     return result;
@@ -605,7 +608,9 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
     FixResult fix;
     const RequestFile* target = nullptr;
     if (!parse_fix(resp.text, files, dbgTag, fix, target)) {
-        return failed_fix("Debugger: ungültige Antwort (kein verwertbarer Fix)");
+        FixResult failed = failed_fix("Debugger: ungültige Antwort (kein verwertbarer Fix)");
+        failed.retry_pointless = fix.retry_pointless;
+        return failed;
     }
     if (!fix.success) {
         std::cout << "  " << dbgTag << " meldet success=false – kein Fix\n";
@@ -616,6 +621,7 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
     std::string diff = unified_diff(target->content, fix.fixed_code, target->path);
     if (diff.empty()) {
         std::cout << "  [Debugger] Fix ändert nichts am Code – Versuch verworfen\n";
+        fix.retry_pointless = true;
         return failed_fix(fix, "Debugger-Fix ändert nichts am Code");
     }
 
@@ -656,6 +662,7 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
         }
         FixResult revised;
         if (!parse_fix(resp.text, files, "[Debugger]", revised, target)) {
+            fix.retry_pointless = revised.retry_pointless;
             return failed_fix(fix, "Reviewer fordert Änderungen; Überarbeitung ungültig");
         }
         fix = revised;
@@ -668,6 +675,7 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
         diff = unified_diff(target->content, fix.fixed_code, target->path);
         if (diff.empty()) {
             std::cout << "  [Debugger] Überarbeitung ändert nichts am Code – Versuch verworfen\n";
+            fix.retry_pointless = true;
             return failed_fix(fix, "Überarbeitung ändert nichts am Code");
         }
 

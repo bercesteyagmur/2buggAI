@@ -109,7 +109,7 @@ The Makefile requires `g++` with C++20 support and `libcurl`. Both are provided 
 | `--no-pdf-combined` | Do not write the combined PDF of the run |
 | `--pdf-per-iteration` | Also write one PDF after every fix iteration |
 | `--pdf-dir <dir>` | Write the PDFs into this folder instead of next to the JSON file |
-| `--run-timeout <sec>` | Time limit for each run of the target program (default `120`, `0` = no limit). A server that is still running at the limit is stopped and counted as a timeout, not as a crash |
+| `--run-timeout <sec>` | Time limit for each run of the target program (default `120`, `0` = no limit). A server that is still running at the limit is stopped and counted as a timeout, not as a crash (the report tells the final analysis it is no error). A Spring Boot JAR is stopped as soon as it logs `Started <Class> in ...` and counts as success |
 | `--api-url <url>` | Override OpenAI API base URL |
 | `--api-token <token>` | Set OpenAI API key via CLI |
 | `--` | Arguments after `--` are forwarded to the target program |
@@ -475,6 +475,7 @@ while errors remain AND round < 20:
         write fixed_code to file_path (CodeChanger)
         recompile + re-run → redetect errors
         if error is gone → mark fixed, move to next
+        if the fix was rejected (path not in the request) or changes no file → stop, give up on this error
     if still failing after 5 attempts → give up on this error, try next
 ```
 
@@ -509,6 +510,11 @@ After the loop, a full report is sent to OpenAI for final analysis. The AI respo
 **Python-specific**
 - `SyntaxError`, `ImportError`, `ModuleNotFoundError`
 - Broken packages inside virtual environment (auto-reinstalled)
+
+**Environment problems (no fix attempt)**
+- `[UMGEBUNGSPROBLEM]` in build or run output: database unreachable, DB login, unknown host, missing command,
+  `env_port_in_use` (`Port 8080 was already in use`, `Address already in use`; names the port, hint `docker ps` / `ss -ltnp`),
+  `env_docker_not_running` (`Cannot connect to the Docker daemon`; hint: start Docker Desktop)
 
 **Platform issues**
 - If platform-specific headers are missing (`windows.h`, `conio.h`, `jni.h`, etc.), the fix loop is skipped and only AI analysis is performed — these are environment issues, not code bugs.

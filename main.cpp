@@ -549,7 +549,26 @@ int main(int argc, char** argv) {
             if (runTimeout > 0) c += "timeout -k 5s " + std::to_string(runTimeout) + "s ";
 
             const bool isJar = program.size() > 4 && program.substr(program.size() - 4) == ".jar";
-            c += isJar ? "java -jar " + ShellQuote::quote(program) : ShellQuote::quote(program);
+            // Spring Boot servers never end: stop the JAR once it logs "Started <Class> in ... seconds"
+            // and count that as success (exit 0); otherwise the JAR's own exit code is kept.
+            static const std::string kStopWhenStarted = R"SH(exec 3<&0
+{ java -jar "$0" "$@" <&3 2>&1 & echo "__BUGGAI_PID__$!"; wait $!; printf '\n__BUGGAI_RC__%s\n' "$?"; } | {
+  p=
+  while IFS= read -r l; do
+    case $l in
+      __BUGGAI_PID__*) p=${l#__BUGGAI_PID__}; continue;;
+      *__BUGGAI_RC__*) [ -n "${l%__BUGGAI_RC__*}" ] && printf '%s\n' "${l%__BUGGAI_RC__*}"; exit "${l##*__BUGGAI_RC__}";;
+    esac
+    printf '%s\n' "$l"
+    case $l in *'Started '*' in '*' seconds'*)
+      echo '[buggyAI] Spring Boot gestartet, Server wird beendet'
+      kill "$p" 2>/dev/null; while kill -0 "$p" 2>/dev/null; do sleep 0.2; done; exit 0;;
+    esac
+  done
+  exit 1
+})SH";
+            c += isJar ? "bash -c " + ShellQuote::quote(kStopWhenStarted) + " " + ShellQuote::quote(program)
+                       : ShellQuote::quote(program);
             for (const auto& arg : passArgs) c += " " + ShellQuote::quote(arg);
             return c;
         };
@@ -681,6 +700,19 @@ int main(int argc, char** argv) {
         ChecklistReader reader;
         auto checklist = reader.load();
 
+        // docker compose up failed in the setup (✗ db): keep its environment lines (Docker not
+        // running, port already allocated) in the output, so they are reported as environment
+        // problems and the run errors that follow (DB unreachable, ...) stay follow-up errors.
+        std::string setupEnvLines;
+        for (const auto& s : setupSteps) {
+            if (s.ok() || s.name.rfind("db ", 0) != 0) continue;
+            std::istringstream lines(s.result.output);
+            for (std::string line; std::getline(lines, line);)
+                if (!ErrorDetection::environmentProblems(checklist, line, language).empty())
+                    setupEnvLines += "[setup " + s.name + "] " + line + "\n";
+        }
+        error_output += setupEnvLines;
+
         std::cout << "\n[RAW ERROR OUTPUT]\n";
         std::cout << error_output << "\n";
 
@@ -708,7 +740,7 @@ int main(int argc, char** argv) {
             for (const auto& env : d.environment) {
                 if (std::find(reportedEnvironment.begin(), reportedEnvironment.end(), env) != reportedEnvironment.end()) continue;
                 reportedEnvironment.push_back(env);
-                std::cout << "[UMGEBUNGSPROBLEM] " << env << ": " << ErrorDetection::environmentHint(env) << "\n";
+                std::cout << "[UMGEBUNGSPROBLEM] " << env << ": " << ErrorDetection::environmentHint(env, error_output) << "\n";
             }
             if (!d.environment.empty() && !d.environmentCaused.empty()) {
                 std::cout << "  Folgefehler ohne Code-Fix-Versuch:";
@@ -865,7 +897,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            error_output = freshOutput;  // refresh shared output for next request
+            error_output = freshOutput + setupEnvLines;  // refresh shared output for next request
             detection = detectNow(failedBuild, runPtr);
             reportEnvironment(detection);
             return detection.errors;
@@ -893,7 +925,7 @@ int main(int argc, char** argv) {
                 }
                 std::cout << "Skipping " << current << ": caused by the environment (" << envList << ")\n";
                 fixReport.skipError(current, fixReport.tr(
-                    "Umgebungsproblem (" + envList + "): " + ErrorDetection::environmentHint(detection.environment.front())
+                    "Umgebungsproblem (" + envList + "): " + ErrorDetection::environmentHint(detection.environment.front(), error_output)
                         + " Kein Code-Fix-Versuch.",
                     "Environment problem (" + envList + "): not a code bug, no fix attempt."));
                 giveUp.push_back(current);
@@ -975,6 +1007,10 @@ int main(int argc, char** argv) {
                     history.push_back(FixHistory::describeAttempt(attempt, fix_res.file_path, fix_res.explanation.fix,
                         "not applied (" + (fix_res.failure_reason.empty() ? std::string("no usable fix") : fix_res.failure_reason) + ")",
                         ""));
+                    if (fix_res.retry_pointless) {
+                        std::cout << "  -> Fix verworfen, ein neuer Versuch ändert daran nichts. Fix-Loop für " << current << " abgebrochen.\n";
+                        break;
+                    }
                     continue;
                 }
 
@@ -989,6 +1025,12 @@ int main(int argc, char** argv) {
                     history.push_back(FixHistory::describeAttempt(attempt, fix_res.file_path, fix_res.explanation.fix,
                         std::string("not applied (could not be written: ") + e.what() + ")", ""));
                     continue;
+                }
+                if (changer.previousContent() == fix_res.fixed_code) {
+                    std::cout << "  -> Fix ändert keine Datei. Fix-Loop für " << current << " abgebrochen.\n";
+                    fixReport.addAttempt(reportId, attempt, fix_res, changer.previousContent(), true, false, detectedErrors, {},
+                        "", fixReport.tr("Fix ändert keine Datei, Fix-Loop abgebrochen.", "The fix changes no file, fix loop stopped."));
+                    break;
                 }
                 anyFixApplied = true;
 
@@ -1165,7 +1207,7 @@ int main(int argc, char** argv) {
             if (withEnv.is_object()) {
                 nlohmann::ordered_json envList = nlohmann::ordered_json::array();
                 for (const auto& env : detection.environment) {
-                    envList.push_back({{"name", env}, {"hint", ErrorDetection::environmentHint(env)}});
+                    envList.push_back({{"name", env}, {"hint", ErrorDetection::environmentHint(env, error_output)}});
                 }
                 withEnv["environment_problems"] = envList;
                 withEnv["environment_caused_errors"] = std::vector<std::string>(

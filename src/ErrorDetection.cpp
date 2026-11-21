@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <regex>
 
 namespace {
 
@@ -73,14 +74,31 @@ Result detect(const std::vector<ErrorCategory>& checklist, const std::string& la
     return r;
 }
 
-std::string environmentHint(const std::string& name) {
+static std::string busyPort(const std::string& output) {
+    // Spring Boot: "Port 8080 was already in use"; Node/others: "address already in use :::3000";
+    // Docker: "Bind for 0.0.0.0:8080 failed: port is already allocated"
+    static const std::regex re(R"(port (\d+) was already in use|bind for \S*:(\d+)|address already in use\S*\s+\S*:(\d+))",
+                               std::regex::icase);
+    std::smatch m;
+    if (!std::regex_search(output, m, re)) return "";
+    for (size_t i = 1; i < m.size(); ++i) if (m[i].matched) return m[i].str();
+    return "";
+}
+
+std::string environmentHint(const std::string& name, const std::string& output) {
+    if (name == "env_port_in_use") {
+        const std::string port = busyPort(output);
+        return (port.empty() ? std::string("Der Port") : "Port " + port)
+             + " ist schon belegt (z. B. von einem Docker-Container): mit `docker ps` bzw. `ss -ltnp` den Prozess"
+               " finden und beenden oder einen anderen Port verwenden.";
+    }
     static const std::map<std::string, std::string> hints = {
         {"env_service_unreachable",
          "Ein Dienst (z. B. Datenbank) ist nicht erreichbar: starten und Host/Port prüfen, dann erneut ausführen."},
         {"env_db_authentication",
          "Anmeldung an der Datenbank fehlgeschlagen: Benutzer/Passwort/Datenbankname der Umgebung prüfen."},
-        {"env_port_in_use",
-         "Der Port ist schon belegt: den laufenden Prozess beenden oder einen anderen Port verwenden."},
+        {"env_docker_not_running",
+         "Docker läuft nicht: Docker Desktop bzw. den Docker-Dienst starten, dann erneut ausführen."},
         {"env_unknown_host",
          "Hostname nicht auflösbar bzw. kein Netzwerk: Netzwerk/Proxy/Hostnamen prüfen."},
         {"env_command_not_found",

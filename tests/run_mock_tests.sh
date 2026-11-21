@@ -134,6 +134,8 @@ echo "== badpath: Debugger liefert unbekannten Pfad"
 run_case badpath $(pipeline_env badpath)
 check badpath "Pfad verworfen"             has "Verworfen: Pfad '../../etc/passwd' war nicht Teil des Requests"
 check badpath "kein Reviewer-Aufruf"       reqs badpath "not any(r['role']=='reviewer' for r in rows)"
+check badpath "Fix-Loop bricht ab"         has "ein neuer Versuch ändert daran nichts. Fix-Loop für"
+check badpath "nur 1 Debugger-Aufruf"      reqs badpath "sum(r['role']=='debugger' for r in rows)==1"
 check badpath "Datei unverändert"          unfixed
 check badpath "kein Absturz"               test "$RC" -eq 0
 

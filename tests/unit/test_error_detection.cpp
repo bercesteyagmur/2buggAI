@@ -80,6 +80,48 @@ TEST_CASE("detection: database down is an environment problem, not a code bug") 
     CHECK(!ErrorDetection::environmentHint("env_service_unreachable").empty());
 }
 
+TEST_CASE("detection: busy port and stopped Docker are environment problems with a hint") {
+    // swendoc: docker compose started "app" on 8080, then the local Spring Boot JAR failed
+    const auto r = detect("java", kMavenOk, false,
+        "***************************\nAPPLICATION FAILED TO START\n***************************\n\n"
+        "Description:\n\nWeb server failed to start. Port 8080 was already in use.\n", true);
+    CHECK(contains(r.environment, "env_port_in_use"));
+    CHECK(r.environmentCaused.size() == r.errors.size());
+    const std::string hint = ErrorDetection::environmentHint("env_port_in_use", "Port 8080 was already in use.");
+    CHECK(hint.find("Port 8080") != std::string::npos);
+    CHECK(hint.find("docker ps") != std::string::npos && hint.find("ss -ltnp") != std::string::npos);
+    CHECK(ErrorDetection::environmentHint("env_port_in_use",
+        "Error: listen EADDRINUSE: address already in use :::3000").find("Port 3000") != std::string::npos);
+    CHECK(ErrorDetection::environmentHint("env_port_in_use",
+        "Bind for 0.0.0.0:5432 failed: port is already allocated").find("Port 5432") != std::string::npos);
+    CHECK(ErrorDetection::environmentHint("env_port_in_use",
+        "12:34:56 OSError: [Errno 98] Address already in use").find("Der Port") == 0);
+
+    const auto d = detect("java", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+                                  "Is the docker daemon running?\n", true, "", false);
+    CHECK(contains(d.environment, "env_docker_not_running"));
+    CHECK(ErrorDetection::environmentHint("env_docker_not_running").find("Docker Desktop") != std::string::npos);
+}
+
+TEST_CASE("detection: failed docker compose up lines make run errors follow-up errors") {
+    // main.cpp appends these lines from a failed "db ...: docker compose up" setup step
+    const std::string setup =
+        "[setup db .: docker compose up] Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+        "Is the docker daemon running?\n"
+        "[setup db .: docker compose up] Error response from daemon: driver failed programming external "
+        "connectivity: Bind for 0.0.0.0:5432 failed: port is already allocated\n";
+    const auto r = detect("java", kMavenOk, false, kNoDatabase + setup, true);
+    CHECK(contains(r.environment, "env_docker_not_running"));
+    CHECK(contains(r.environment, "env_port_in_use"));
+    CHECK(contains(r.environment, "env_service_unreachable"));
+    CHECK(r.environmentCaused.size() == r.errors.size());
+    CHECK(ErrorDetection::environmentHint("env_port_in_use", setup).find("Port 5432") != std::string::npos);
+
+    // the setup lines alone do not add code error categories
+    const auto only = detect("java", kMavenOk, false, setup, false);
+    CHECK(only.errors.empty());
+}
+
 TEST_CASE("detection: code errors next to an environment problem are still fixed") {
     // compile error in the build, database error in the (older) run output
     const auto r = detect("java", "Main.java:3: error: ';' expected\n", true, kNoDatabase, true);

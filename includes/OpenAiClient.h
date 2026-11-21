@@ -67,6 +67,9 @@ struct FixResult {
     ReviewOutcome review;
     VerifyOutcome verification;
     std::string failure_reason;
+    // The same request would be rejected the same way (path not in the request, no change):
+    // the fix loop stops for this error instead of paying for more attempts.
+    bool retry_pointless = false;
 };
 
 // Parses the explanation fields of a Debugger answer (raw model text, JSON may be wrapped in

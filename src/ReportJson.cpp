@@ -165,6 +165,13 @@ std::string make_report_json(
             {"output_original_bytes", orig},
             {"output_truncated", out.size() != orig}
         };
+        // Exit 124 = stopped by --run-timeout (servers never end), not a failure of the program
+        if (plain_run->status == ExecutionStatus::TIMEOUT) {
+            j["run"]["exit_code"] = nullptr;
+            j["run"]["stopped_by_run_timeout"] = true;
+            j["run"]["note"] = "The tool stopped the program at the --run-timeout limit (normal for servers). "
+                               "This is not a crash or error; do not report it as one.";
+        }
     } else {
         j["run"] = nullptr;
     }

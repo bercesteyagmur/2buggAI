@@ -161,6 +161,9 @@ while errors remain AND round < 20:
 ```
 
 - Maximum 20 global rounds, 5 attempts per error
+- A fix that is rejected because its path was not part of the request, or that changes no file, stops the attempts for this error (`FixResult::retry_pointless`); a retry would fail the same way
+- Errors that only appear next to an environment problem (`detection_type environment` in the checklist, e.g. `env_port_in_use`, `env_docker_not_running`) are reported as `[UMGEBUNGSPROBLEM]` with a hint and never sent to the model
+- A Spring Boot JAR is stopped once it logs `Started <Class> in ... seconds` (exit 0, success); a run stopped by `--run-timeout` (exit 124) is marked `stopped_by_run_timeout` in the report, not as a failure
 - After each fix, the project is rebuilt from scratch to get a clean error state
 - Python venv syntax errors inside installed packages trigger a reinstall instead of an AI fix
 
