@@ -20,6 +20,12 @@ static std::string detectJavaVersion(const std::string& content) {
         return match[1];
     }
 
+    std::regex toolchainRegex(R"((?:JavaLanguageVersion\.of|jvmToolchain)\(\s*(\d+))");
+
+    if (std::regex_search(content, match, toolchainRegex)) {
+        return match[1];
+    }
+
     std::regex sourceRegex(
         R"(sourceCompatibility\s*=\s*['"]?(\d+))");
 
@@ -64,7 +70,7 @@ static std::string detectGradleVersion(const std::string& projectPath) {
                 buffer.str();
 
             std::regex gradleRegex(
-                R"(gradle-(\d+(\.\d+)*)-bin)");
+                R"(gradle-(\d+(\.\d+)*)-(?:bin|all))");
 
             std::smatch match;
 
@@ -85,8 +91,8 @@ static std::string detectGradleVersion(const std::string& projectPath) {
             continue;
         }
 
-        if (entry.path().filename() ==
-            "build.gradle") {
+        if (entry.path().filename() == "build.gradle"
+            || entry.path().filename() == "build.gradle.kts") {
 
             std::ifstream file(entry.path());
 
@@ -213,6 +219,7 @@ static std::string detectRequiredJavaHome(const std::string& projectPath) {
             entry.path().filename().string();
 
         if (filename != "build.gradle" &&
+            filename != "build.gradle.kts" &&
             filename != "pom.xml") {
 
             continue;
@@ -560,34 +567,44 @@ std::string Compiler::compileGradle(const std::string& projectPath) {
 
     std::string javaHome = detectRequiredJavaHome(projectPath);
 
+    // The wrapper brings its own Gradle (same as the component setup): no Gradle download, and
+    // the JDK the build file asks for (or the system JDK) instead of a guess from the Gradle version.
+    const bool hasWrapper = std::filesystem::exists(projectPath + "/gradlew")
+                         && std::filesystem::exists(projectPath + "/gradle/wrapper/gradle-wrapper.jar");
+
     std::string gradleVersion = detectGradleVersion(projectPath);
+    std::string gradleExecutable = "gradle";
 
-    std::string compatibleJava =
-    getCompatibleJavaVersion(
-        gradleVersion);
+    if (hasWrapper) {
+        if (!javaHome.empty()) ensureJavaInstalled(javaHome, javaHome.substr(javaHome.find("java-") + 5, javaHome.find("-openjdk") - javaHome.find("java-") - 5));
+    } else {
+        std::string compatibleJava =
+        getCompatibleJavaVersion(
+            gradleVersion);
 
-    javaHome =
-        "/usr/lib/jvm/java-" +
-        compatibleJava +
-        "-openjdk-amd64";
+        javaHome =
+            "/usr/lib/jvm/java-" +
+            compatibleJava +
+            "-openjdk-amd64";
 
-    ensureJavaInstalled(
-        javaHome,
-        compatibleJava
-    );
+        ensureJavaInstalled(
+            javaHome,
+            compatibleJava
+        );
 
-    std::cout
-        << "Using compatible Java "
-        << compatibleJava
-        << " for Gradle "
-        << gradleVersion
-        << "\n";
+        std::cout
+            << "Using compatible Java "
+            << compatibleJava
+            << " for Gradle "
+            << gradleVersion
+            << "\n";
 
-    std::string gradleExecutable =ensureGradleInstalled(gradleVersion);
+        gradleExecutable = ensureGradleInstalled(gradleVersion);
 
-    std::cout << "Using Gradle version: "
-              << gradleVersion
-              << "\n";
+        std::cout << "Using Gradle version: "
+                  << gradleVersion
+                  << "\n";
+    }
 
 
     if (javaHome.find("17") != std::string::npos) {
@@ -612,7 +629,7 @@ std::string Compiler::compileGradle(const std::string& projectPath) {
             " && export PATH=$JAVA_HOME/bin:$PATH && ";
     }
 
-    if (std::filesystem::exists(projectPath + "/gradlew")) {
+    if (hasWrapper) {
         cmd = "cd " + ShellQuote::quote(projectPath) +
               " && " + javaEnv +
               "chmod +x gradlew && ./gradlew build --stacktrace 2>&1";

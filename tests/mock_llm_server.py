@@ -142,6 +142,8 @@ def history_fix(user_prompt, n):
 # detect_env:  Dienst nicht erreichbar -> darf gar nicht erst angefragt werden
 DETECT_FIXES = {
     "detect_exit": [("Main.java", "        System.exit(3);\n", "")],
+    # tests/fixtures/kotlin_sample: Kotlin type error in Main.kt
+    "kotlin": [("Main.kt", 'val count: Int = "three"', "val count: Int = 3")],
     "detect_gdb": [("crash.c", "    int *p = NULL;\n", "    /* p is set below */\n    int *p = NULL;\n"),
                    ("crash.c", "    int *p = NULL;\n", "    int v = 0;\n    int *p = &v;\n")],
     # Python project with two wrong results; one attempt of every kind, in this order:

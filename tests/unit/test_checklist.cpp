@@ -131,3 +131,17 @@ TEST_CASE("checklist: Java JAR without Main-Class and missing runtime dependenci
     CHECK(!contains(ok, "jdbc_driver_missing"));
     CHECK(!contains(ok, "uncaught_exception_main"));
 }
+
+TEST_CASE("checklist: Kotlin compiler errors are classified in the Java flow") {
+    const std::string out =
+        "e: file:///p/Main.kt:4:22 Type mismatch: inferred type is String but Int was expected\n"
+        "e: file:///p/Main.kt:6:5 Unresolved reference: foo\n"
+        "e: file:///p/Main.kt:8:5 None of the following candidates is applicable:\n";
+    const auto errors = match(out, "java");   // Kotlin projects run as language "java"
+    CHECK(contains(errors, "kotlin_type_mismatch"));
+    CHECK(contains(errors, "kotlin_unresolved_reference"));
+    CHECK(contains(errors, "kotlin_no_applicable_candidate"));
+    CHECK(contains(match("e: file:///p/Main.kt:4:22 Initializer type mismatch: expected 'kotlin.Int', actual 'kotlin.String'.", "java"),
+                   "kotlin_type_mismatch"));
+    CHECK(!contains(match(out, "python"), "kotlin_type_mismatch"));
+}

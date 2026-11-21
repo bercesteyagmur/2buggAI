@@ -655,7 +655,8 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
         const fs::path dir = dirOf(c);
         const bool maven = c.build == "maven";
         const std::string wrapper = maven ? "mvnw" : "gradlew";
-        const bool hasWrapper = fs::exists(dir / wrapper);
+        // Gradle: gradlew only works together with gradle/wrapper/gradle-wrapper.jar, else use gradle
+        const bool hasWrapper = fs::exists(dir / wrapper) && (maven || fs::exists(dir / "gradle/wrapper/gradle-wrapper.jar"));
 
         // Untermodul ohne eigenen Wrapper baut der Eltern-Build mit
         const bool parentBuilds = std::any_of(components.begin(), components.end(), [&](const Component& p) {

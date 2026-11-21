@@ -139,7 +139,7 @@ bool ChecklistReader::appendIfNew(const std::string& errorName, const std::strin
     // Validate language (fallback to "general" if invalid)
     std::string lang = language;
     if (lang != "general" && lang != "c" && lang != "cpp"
-        && lang != "java" && lang != "python"
+        && lang != "java" && lang != "kotlin" && lang != "python"
         && lang != "php" && lang != "javascript" && lang != "typescript"
         && lang != "vue" && lang != "sql") {
         lang = "general";

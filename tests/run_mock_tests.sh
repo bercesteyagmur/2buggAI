@@ -177,6 +177,30 @@ check comp "Tabelle: search/queue/storage/proxy" bash -c "grep -qE '^\. +\| sear
 check comp "Tabelle: app-Dienste (build:)"  bash -c "grep -qE '^\. +\| app .*\| app +\| -' <<<\"\$0\" && grep -qE '^\. +\| app .*\| ocrworker +\| -' <<<\"\$0\"" "$COMP_OUT"
 check comp "JSON: angular ohne node_modules" python3 -I -c "import json,sys; c={x['path']:x for x in json.load(open(sys.argv[1]))['components']}; sys.exit(0 if c['ui']['framework']=='angular' and c['ui']['languages']=={} else 1)" "$WORK/comp.json"
 
+echo "== kotlin: Spring Boot + Gradle (Kotlin DSL), Typfehler in Main.kt (./gradlew-Ersatz, offline)"
+if command -v javac >/dev/null && command -v jar >/dev/null; then
+    DIR="$WORK/kotlin"; mkdir -p "$DIR/out"
+    cp "$ROOT/errorchecklist.txt" "$DIR/"; cp -r "$ROOT/tests/fixtures/kotlin_sample" "$DIR/proj"
+    OUT="$(cd "$DIR" && env -i PATH="$PATH" HOME="$HOME" OPENAI_API_KEY=$FAKE_OPENAI OPENAI_MODEL=mock-legacy \
+           OPENAI_BASE_URL=$BASE/kotlin/legacy timeout 300 "$BUGGY" --path "$DIR/proj" --fix "fix all errors" \
+           --run-timeout 60 --json-out "$DIR/out/report.json" 2>&1)"
+    RC=$?
+    printf '%s\n' "$OUT" > "$WORK/kotlin.log"
+    check kotlin "Komponente: gradle, spring-boot, java + kotlin" bash -c "grep -qE '^\. +\| backend +\| java:1 kotlin:1 +\| gradle +\| spring-boot' <<<\"\$0\"" "$OUT"
+    check kotlin "Setup baut mit ./gradlew"    has "./gradlew build -x test"
+    check kotlin "Sprache java (JVM-Ablauf)"   has "[LANGUAGE] java"
+    check kotlin "Kotlin-Fehler klassifiziert" has "- kotlin_type_mismatch"
+    check kotlin "Datei und Zeile im Report"   python3 -I -c "import json,sys
+r=json.load(open('$DIR/out/report.json'))
+f=[x for x in r['fix_report']['fixes'] if x['error_name']=='kotlin_type_mismatch'][0]
+sys.exit(0 if f['file'].endswith('src/main/kotlin/demo/Main.kt') and 4 in f['lines'] else 1)"
+    check kotlin "Fix-Loop behebt den Fehler"  has "-> fixed"
+    check kotlin "Main.kt korrigiert"          grep -qF 'val count: Int = 3' "$DIR/proj/src/main/kotlin/demo/Main.kt"
+    check kotlin "kein Absturz"                test "$RC" -eq 0
+else
+    echo "  skip javac/jar fehlen"
+fi
+
 echo "== Keys in keinem Log"
 check all "keine Fake-Keys in Ausgaben" bash -c "! grep -rqE '$FAKE_GEMINI|$FAKE_CLAUDE|$FAKE_OPENAI' '$WORK'/*.log"
 

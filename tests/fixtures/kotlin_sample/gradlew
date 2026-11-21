@@ -1,0 +1,20 @@
+#!/bin/sh
+# Stand-in for the Gradle wrapper (offline test, see README.md).
+cd "$(dirname "$0")" || exit 1
+if grep -q 'val count: Int = "three"' src/main/kotlin/demo/Main.kt; then
+    echo "> Task :compileKotlin FAILED"
+    echo "e: file://$PWD/src/main/kotlin/demo/Main.kt:4:22 Type mismatch: inferred type is String but Int was expected"
+    echo ""
+    echo "FAILURE: Build failed with an exception."
+    exit 1
+fi
+mkdir -p build/tmp build/libs
+cat > build/tmp/App.java <<'JAVA'
+public class App {
+    public static void main(String[] args) {
+        System.out.println("count = 3");
+    }
+}
+JAVA
+javac -d build/tmp build/tmp/App.java && jar cfe build/libs/app.jar App -C build/tmp App.class || exit 1
+echo "BUILD SUCCESSFUL"

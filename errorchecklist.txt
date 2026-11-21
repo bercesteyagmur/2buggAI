@@ -64,6 +64,18 @@ general | env_docker_not_running | environment | Cannot connect to the Docker da
 general | env_unknown_host | environment | UnknownHostException, Name or service not known, Temporary failure in name resolution, getaddrinfo ENOTFOUND, Could not resolve host
 general | env_command_not_found | environment | command not found
 
+# ---------------- Kotlin ----------------
+# Kotlin runs in the Java flow (language "java"); these entries apply to it as well.
+# Compiler lines look like "e: file:///proj/src/Main.kt:12:5 Unresolved reference: foo" (K2) or
+# "e: /proj/src/Main.kt: (12, 5): Type mismatch: ..." (older versions).
+kotlin | kotlin_unresolved_reference | detect_from_output | Unresolved reference
+kotlin | kotlin_type_mismatch | detect_from_output | Type mismatch, Initializer type mismatch, Return type mismatch, Assignment type mismatch, Argument type mismatch
+kotlin | kotlin_no_applicable_candidate | detect_from_output | None of the following candidates is applicable, No value passed for parameter, Too many arguments for
+kotlin | kotlin_null_safety | detect_from_output | Only safe (?.) or non-null asserted (!!.) calls are allowed, Smart cast to, Null can not be a value of a non-null type, Null cannot be a value of a non-null type
+kotlin | kotlin_val_reassign | detect_from_output | Val cannot be reassigned
+kotlin | kotlin_missing_return | detect_from_output | A 'return' expression required in a function with a block body
+kotlin | kotlin_when_not_exhaustive | detect_from_output | 'when' expression must be exhaustive
+
 # ---------------- C ----------------
 c | implicit_declaration | detect_from_output | implicit declaration
 c | missing_include_c | detect_from_output | undeclared
@@ -363,3 +375,17 @@ java | test_hang | detect_from_output | test_hang
 general | port_in_use | detect_from_output | port_in_use
 
 general | service_unreachable | detect_from_output | service_unreachable
+
+java | test_environment_dependency | detect_from_output | test_environment_dependency
+
+java | type_mismatch | detect_from_output | type_mismatch
+
+java | naming_inconsistency | detect_from_output | naming_inconsistency
+
+java | invalid_query_method | detect_from_output | invalid_query_method
+
+java | bean_property_mismatch | detect_from_output | bean_property_mismatch
+
+java | invalid_property_path | detect_from_output | invalid_property_path
+
+java | invalid_mapping | detect_from_output | invalid_mapping

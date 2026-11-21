@@ -21,7 +21,7 @@ std::string LanguageDetector::languageOf(const std::string& path) {
     static const std::map<std::string, std::string> languages = {
         {".c", "c"}, {".h", "c"},
         {".cpp", "cpp"}, {".cc", "cpp"}, {".cxx", "cpp"}, {".hpp", "cpp"}, {".hh", "cpp"},
-        {".java", "java"}, {".kt", "kotlin"},
+        {".java", "java"}, {".kt", "kotlin"}, {".kts", "kotlin"},
         {".py", "python"},
         {".js", "javascript"}, {".mjs", "javascript"}, {".cjs", "javascript"}, {".jsx", "javascript"},
         {".ts", "typescript"}, {".tsx", "typescript"},
@@ -72,7 +72,8 @@ std::string LanguageDetector::detect(const std::vector<std::string>& files) {
         if (endsWith(f, ".cpp") || endsWith(f, ".cc")) {
             hasCpp = true;
         }
-        if (endsWith(f, ".java")) {
+        // Kotlin runs on the JVM: same build and run flow as Java (Maven/Gradle, java -jar)
+        if (endsWith(f, ".java") || endsWith(f, ".kt") || endsWith(f, ".kts")) {
              hasJava = true;
         }
         if (endsWith(f, ".py")) {
@@ -182,7 +183,8 @@ std::vector<Component> LanguageDetector::detectComponents(const std::string& roo
         }
         if (!it->is_regular_file()) continue;
         filesByDir[rel.parent_path()].insert(rel.filename().string());
-        if (!languageOf(rel.string()).empty()) sources.push_back(rel);
+        // build.gradle.kts / settings.gradle.kts are build scripts, not Kotlin sources of the component
+        if (!languageOf(rel.string()).empty() && rel.string().find(".gradle.kts") == std::string::npos) sources.push_back(rel);
     }
 
     for (const auto& [dir, names] : filesByDir) {
@@ -197,11 +199,13 @@ std::vector<Component> LanguageDetector::detectComponents(const std::string& roo
             std::string java = maven
                 ? firstCapture(text, {R"(<java\.version>\s*([\w.]+))", R"(<maven\.compiler\.release>\s*([\w.]+))",
                                       R"(<release>\s*([\w.]+))", R"(<maven\.compiler\.source>\s*([\w.]+))"})
-                : firstCapture(text, {R"(JavaLanguageVersion\.of\(\s*(\d+))", R"(JavaVersion\.VERSION_([\d_]+))",
+                : firstCapture(text, {R"(JavaLanguageVersion\.of\(\s*(\d+))", R"(jvmToolchain\(\s*(\d+))",
+                                      R"(JavaVersion\.VERSION_([\d_]+))",
                                       R"(sourceCompatibility\s*=\s*['"]?([\d.]+))", R"(jvmTarget\s*=\s*['"]?([\d.]+))"});
             std::replace(java.begin(), java.end(), '_', '.');
             components.push_back({path, "backend", {}, maven ? "maven" : "gradle",
-                                  text.find("spring-boot") != std::string::npos ? "spring-boot" : "",
+                                  (text.find("spring-boot") != std::string::npos
+                                   || text.find("org.springframework.boot") != std::string::npos) ? "spring-boot" : "",
                                   java.empty() ? "" : "java " + java, ""});
         }
 

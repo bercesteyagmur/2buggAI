@@ -415,7 +415,7 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            if (entry.path().filename() == "build.gradle") {
+            if (entry.path().filename() == "build.gradle" || entry.path().filename() == "build.gradle.kts") {
                 nestedGradle = true;
 
                 std::cout << "Detected nested Gradle module: "

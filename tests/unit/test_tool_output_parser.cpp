@@ -267,3 +267,23 @@ TEST_CASE("parser: unknown tools use the generic parser") {
     CHECK(errors[0].line == 7);
     CHECK(errors[0].tool == "contract");
 }
+
+TEST_CASE("parser: kotlin compiler errors (K2 file URL and older format)") {
+    const std::string out =
+        "> Task :compileKotlin FAILED\n"
+        "e: file:///home/u/proj/src/main/kotlin/demo/Main.kt:4:22 Type mismatch: inferred type is String but Int was expected\n"
+        "e: /home/u/proj/src/main/kotlin/demo/Util.kt: (12, 5): Unresolved reference: foo\n"
+        "w: file:///home/u/proj/src/main/kotlin/demo/Main.kt:3:9 Variable 'x' is never used\n"
+        "e: file:///home/u/proj/src/main/kotlin/demo/Main.kt:9:5 None of the following candidates is applicable:\n";
+    const auto errors = ToolOutputParser::parseKotlin(out);
+    REQUIRE(errors.size() == 4);
+    CHECK(errors[0].file == "/home/u/proj/src/main/kotlin/demo/Main.kt");
+    CHECK(errors[0].line == 4);
+    CHECK(errors[0].column == 22);
+    CHECK(errors[0].severity == "error");
+    CHECK(errors[1].file == "/home/u/proj/src/main/kotlin/demo/Util.kt");
+    CHECK(errors[1].line == 12);
+    CHECK(errors[2].severity == "warning");
+    CHECK(errors[3].line == 9);
+    CHECK(ToolOutputParser::parseGeneric(out).size() == 4);
+}

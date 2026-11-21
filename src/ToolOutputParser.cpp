@@ -301,6 +301,27 @@ std::vector<CodeError> ToolOutputParser::parseJest(const std::string& output) {
 }
 
 // ---------------------------------------------------------------------------
+// Kotlin compiler (Gradle compileKotlin, kotlinc)
+// ---------------------------------------------------------------------------
+//
+//   e: file:///proj/src/main/kotlin/Main.kt:5:27 Type mismatch: inferred type is String but Int was expected   (K2)
+//   e: /proj/src/main/kotlin/Main.kt: (5, 27): Type mismatch: ...                                              (older)
+//   w: file:///proj/src/main/kotlin/Main.kt:3:9 Variable 'x' is never used
+std::vector<CodeError> ToolOutputParser::parseKotlin(const std::string& output) {
+    static const std::regex urlRe(R"re(^([ew]): (?:file://)?(\S.*?\.kts?):(\d+):(\d+):? (.+)$)re");
+    static const std::regex oldRe(R"re(^([ew]): (?:file://)?(\S.*?\.kts?): \((\d+), (\d+)\): (.+)$)re");
+
+    std::vector<CodeError> errors;
+    for (const auto& line : splitLines(output)) {
+        std::smatch m;
+        if (!std::regex_match(line, m, urlRe) && !std::regex_match(line, m, oldRe)) continue;
+        errors.push_back(makeError(m[2].str(), toInt(m[3].str()), toInt(m[4].str()), m[5].str(),
+                                   m[1].str() == "w" ? "warning" : "error"));
+    }
+    return errors;
+}
+
+// ---------------------------------------------------------------------------
 // SQL dry run (StackToolchain) and alembic
 // ---------------------------------------------------------------------------
 //
@@ -355,6 +376,7 @@ std::vector<CodeError> ToolOutputParser::parseGeneric(const std::string& output)
     std::vector<CodeError> errors = parsePython(output);
     for (auto& e : parseTsc(output)) errors.push_back(e);
     for (auto& e : parseSql(output)) errors.push_back(e);
+    for (auto& e : parseKotlin(output)) errors.push_back(e);
     if (errors.empty()) errors = parseLint(output);
     return errors;
 }

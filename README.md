@@ -209,6 +209,10 @@ If a Java/Kotlin backend or an Angular/React frontend is detected (PHP projects 
 | `backend` | JDK from the detected Java version (`/usr/lib/jvm/java-<v>-openjdk-*`, else `apt install openjdk-<v>-jdk-headless`), then `./mvnw` / `mvn -B package -DskipTests` or `./gradlew` / `gradle build -x test`; sub-modules without their own wrapper are built by the parent. The analysis reuses this build (no second `clean install`); a Spring Boot jar is started for at most 60 s, a timeout counts as "server running". The old Java path (`Compiler`) also prefers `mvnw` and installs `maven` via apt if neither exists |
 | `frontend` | `npm ci` (`npm install` without `package-lock.json`), then `npm run build` |
 
+### Kotlin (Spring Boot + Gradle)
+
+`.kt` / `.kts` files count as Kotlin and share the component (and the Java build/run flow, language `java`) with Java files; the component table shows e.g. `java:1 kotlin:1`. `build.gradle.kts` / `build.gradle` are detected as Gradle, the plugin `org.springframework.boot` as framework `spring-boot`. Gradle projects are built with `./gradlew` (when `gradle/wrapper/gradle-wrapper.jar` exists, no Gradle download and the JDK the build file asks for), otherwise with `gradle`. Kotlin compiler lines (`e: file:///…/Main.kt:4:22 Type mismatch …`, also the older `e: /…/Main.kt: (4, 22): …`) give file and line for the report and are classified by the `kotlin` entries of `errorchecklist.txt` (`kotlin_unresolved_reference`, `kotlin_type_mismatch`, `kotlin_no_applicable_candidate`, `kotlin_null_safety`, …). Test: case `kotlin` in `tests/run_mock_tests.sh` with `tests/fixtures/kotlin_sample` (a `gradlew` stand-in, no network).
+
 ### Python environment management
 
 For Python projects, the tool:
