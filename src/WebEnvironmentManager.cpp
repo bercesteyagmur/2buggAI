@@ -86,6 +86,27 @@ bool WebEnvironmentManager::commandExists(const std::string& command) {
     return system(cmd.c_str()) == 0;
 }
 
+// "1.8" -> "8", "17.0.2" -> "17"; leer/unbrauchbar -> "17" (kein Rückgriff auf das System-Java)
+std::string WebEnvironmentManager::normalizeJdkVersion(std::string v) {
+    if (v.rfind("1.", 0) == 0) v = v.substr(2);
+    v = v.substr(0, v.find('.'));
+    return !v.empty() && std::all_of(v.begin(), v.end(), ::isdigit) ? v : "17";
+}
+
+// JDK-Verzeichnis zur Version (JVM_DIR_OVERRIDE überschreibt /usr/lib/jvm, für Tests); fehlt es: apt install
+std::string WebEnvironmentManager::jdkHome(const std::string& version) {
+    const char* base = std::getenv("JVM_DIR_OVERRIDE");
+    const std::string find = "ls -d " + ShellQuote::quote(base ? base : "/usr/lib/jvm") + "/java-" + version + "-openjdk-* 2>/dev/null | head -n 1";
+    std::string home = trim(readCommandOutput(find));
+    if (home.empty() && aptInstall({"openjdk-" + version + "-jdk-headless"})) home = trim(readCommandOutput(find));
+    return home;
+}
+
+std::string WebEnvironmentManager::javaEnvFor(const std::string& home) {
+    if (home.empty()) return "";   // JDK nicht auffindbar/installierbar: der Build meldet das selbst
+    return "export JAVA_HOME=" + ShellQuote::quote(home) + " PATH=" + ShellQuote::quote(home + "/bin") + ":\"$PATH\" && ";
+}
+
 bool WebEnvironmentManager::aptInstall(const std::vector<std::string>& packages) {
     if (packages.empty()) return true;
 
@@ -667,20 +688,14 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
         if (parentBuilds && !hasWrapper) continue;
         if (!failedStep.empty()) { skip("backend " + c.path, dir); continue; }
 
-        // c.version ist "java 17" bzw. "java 1.8"
-        std::string version = c.version.rfind("java ", 0) == 0 ? c.version.substr(5) : "";
-        if (version.rfind("1.", 0) == 0) version = version.substr(2);
-        std::string javaEnv;
-        if (!version.empty() && std::all_of(version.begin(), version.end(), ::isdigit)) {
-            const std::string find = "ls -d /usr/lib/jvm/java-" + version + "-openjdk-* 2>/dev/null | head -n 1";
-            std::string home = trim(readCommandOutput(find));
-            if (home.empty() && aptInstall({"openjdk-" + version + "-jdk-headless"})) home = trim(readCommandOutput(find));
-            if (!add(fixedStep("backend " + c.path + ": JDK " + version, find, !home.empty(),
-                               home.empty() ? "JDK " + version + " nicht gefunden, apt install openjdk-" + version + "-jdk-headless fehlgeschlagen" : home), true)) {
-                continue;
-            }
-            javaEnv = "export JAVA_HOME=" + ShellQuote::quote(home) + " PATH=" + ShellQuote::quote(home + "/bin") + ":\"$PATH\" && ";
+        // c.version ist "java 17" bzw. "java 1.8"; nie das System-Java nehmen
+        const std::string version = normalizeJdkVersion(c.version.rfind("java ", 0) == 0 ? c.version.substr(5) : "");
+        const std::string home = jdkHome(version);
+        if (!add(fixedStep("backend " + c.path + ": JDK " + version, "ls /usr/lib/jvm", !home.empty(),
+                           home.empty() ? "JDK " + version + " nicht gefunden, apt install openjdk-" + version + "-jdk-headless fehlgeschlagen" : home), true)) {
+            continue;
         }
+        const std::string javaEnv = javaEnvFor(home);
 
         std::string tool = maven ? "mvn" : "gradle";
         if (hasWrapper) {

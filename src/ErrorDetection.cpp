@@ -31,6 +31,9 @@ std::vector<std::string> environmentProblems(const std::vector<ErrorCategory>& c
     for (const auto& c : checklist) {
         if (c.detection_type != "environment") continue;
         if (!c.language.empty() && c.language != "general" && c.language != language) continue;
+        // "invalid source release" etc. only count as JDK mismatch when the build tool itself crashed
+        if (c.name == "env_jdk_incompatible" && text.find("gradle") == std::string::npos
+            && text.find("groovy") == std::string::npos && text.find("classreader") == std::string::npos) continue;
         for (const auto& k : c.keywords) {
             if (!k.empty() && text.find(lower(k)) != std::string::npos) {
                 if (!contains(found, c.name)) found.push_back(c.name);
@@ -101,6 +104,8 @@ std::string environmentHint(const std::string& name, const std::string& output) 
          "Docker läuft nicht: Docker Desktop bzw. den Docker-Dienst starten, dann erneut ausführen."},
         {"env_unknown_host",
          "Hostname nicht auflösbar bzw. kein Netzwerk: Netzwerk/Proxy/Hostnamen prüfen."},
+        {"env_jdk_incompatible",
+         "Das Build-Tool läuft mit einem nicht passenden JDK: JAVA_HOME auf ein vom Projekt unterstütztes JDK setzen."},
         {"env_command_not_found",
          "Ein benötigtes Programm ist nicht installiert oder nicht im PATH."},
     };

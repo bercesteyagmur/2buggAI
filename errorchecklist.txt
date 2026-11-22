@@ -63,6 +63,8 @@ general | env_port_in_use | environment | Address already in use, EADDRINUSE, wa
 general | env_docker_not_running | environment | Cannot connect to the Docker daemon, Is the docker daemon running
 general | env_unknown_host | environment | UnknownHostException, Name or service not known, Temporary failure in name resolution, getaddrinfo ENOTFOUND, Could not resolve host
 general | env_command_not_found | environment | command not found
+# Only with Gradle/Groovy/ClassReader in the output (ErrorDetection): the build tool runs on a JDK that is too new/old
+general | env_jdk_incompatible | environment | Unsupported class file major version, Unsupported Java, invalid source release
 
 # ---------------- Kotlin ----------------
 # Kotlin runs in the Java flow (language "java"); these entries apply to it as well.

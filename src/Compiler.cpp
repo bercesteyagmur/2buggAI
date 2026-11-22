@@ -13,7 +13,7 @@
 
 static std::string detectJavaVersion(const std::string& content) {
 
-    std::regex versionRegex(R"(VERSION_(\d+))");
+    std::regex versionRegex(R"(VERSION_(?:1_)?(\d+))");
     std::smatch match;
 
     if (std::regex_search(content, match, versionRegex)) {
@@ -27,14 +27,14 @@ static std::string detectJavaVersion(const std::string& content) {
     }
 
     std::regex sourceRegex(
-        R"(sourceCompatibility\s*=\s*['"]?(\d+))");
+        R"(sourceCompatibility\s*=\s*['"]?(?:1\.)?(\d+))");
 
     if (std::regex_search(content, match, sourceRegex)) {
         return match[1];
     }
 
     std::regex mavenRegex(
-        R"(<maven\.compiler\.source>(\d+)</maven\.compiler\.source>)");
+        R"(<(?:java\.version|maven\.compiler\.(?:release|source)|release)>\s*(?:1\.)?(\d+))");
 
     if (std::regex_search(content, match, mavenRegex)) {
         return match[1];
@@ -204,7 +204,7 @@ static std::string ensureGradleInstalled(
     return executable;
 }
 
-static std::string detectRequiredJavaHome(const std::string& projectPath) {
+static std::string detectRequiredJavaVersion(const std::string& projectPath) {
 
     namespace fs = std::filesystem;
 
@@ -241,66 +241,11 @@ static std::string detectRequiredJavaHome(const std::string& projectPath) {
 
         if (!version.empty()) {
 
-            return "/usr/lib/jvm/java-"
-                   + version +
-                   "-openjdk-amd64";
+            return version;
         }
          }
 
     return "";
-}
-
-static void ensureJavaInstalled(const std::string& javaHome,
-                                const std::string& version) {
-
-    if (javaHome.empty()) {
-        return;
-    }
-
-    if (std::filesystem::exists(javaHome)) {
-
-        std::cout << "Java " << version
-                  << " already installed\n";
-
-        return;
-    }
-
-    std::cout << "Installing Java "
-              << version << "...\n";
-
-    std::string installCmd;
-
-    if (version == "17") {
-
-        installCmd =
-            "sudo -n apt update && "
-            "sudo -n apt install -y openjdk-17-jdk";
-
-    }
-    else if (version == "11") {
-
-        installCmd =
-            "sudo -n apt update && "
-            "sudo -n apt install -y openjdk-11-jdk";
-
-    }
-    else if (version == "8") {
-
-        installCmd =
-            "sudo -n apt update && "
-            "sudo -n apt install -y openjdk-8-jdk";
-    }
-
-    else if (version == "21") {
-        installCmd =
-            "sudo -n apt update && "
-            "sudo -n apt install -y openjdk-21-jdk";
-    }
-
-    std::cout << "Running install command:\n"
-              << installCmd << "\n";
-
-    if (system(installCmd.c_str()) != 0) {}  // Ergebnis bewusst ignoriert
 }
 
 std::string Compiler::compileIfNeeded(const std::string& targetPath) {
@@ -509,29 +454,9 @@ std::string Compiler::useBuildResult(const std::string& output, bool ok, const s
 
 std::string Compiler::compileMaven(const std::string& projectPath) {
 
-    std::string javaHome = detectRequiredJavaHome(projectPath);
-
-    if (javaHome.find("17") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "17");
-
-    }
-    else if (javaHome.find("11") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "11");
-
-    }
-    else if (javaHome.find("8") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "8");
-    }
-
-    std::string javaEnv;
-    if (!javaHome.empty() && std::filesystem::exists(javaHome)) {
-        javaEnv =
-            "export JAVA_HOME=" + javaHome +
-            " && export PATH=$JAVA_HOME/bin:$PATH && ";
-    }
+    // Immer das vom Projekt verlangte JDK, nie das System-Java
+    const std::string javaEnv = WebEnvironmentManager::javaEnvFor(WebEnvironmentManager::jdkHome(
+        WebEnvironmentManager::normalizeJdkVersion(detectRequiredJavaVersion(projectPath))));
 
     std::string mvn = "mvn";
     if (std::filesystem::exists(projectPath + "/mvnw")) {
@@ -565,36 +490,21 @@ std::string Compiler::compileMaven(const std::string& projectPath) {
 std::string Compiler::compileGradle(const std::string& projectPath) {
     std::string cmd;
 
-    std::string javaHome = detectRequiredJavaHome(projectPath);
-
-    // The wrapper brings its own Gradle (same as the component setup): no Gradle download, and
-    // the JDK the build file asks for (or the system JDK) instead of a guess from the Gradle version.
+    // The wrapper brings its own Gradle (same as the component setup): no Gradle download.
+    // The JDK is always the one the build file asks for (or the one the Gradle version needs), never the system JDK.
     const bool hasWrapper = std::filesystem::exists(projectPath + "/gradlew")
                          && std::filesystem::exists(projectPath + "/gradle/wrapper/gradle-wrapper.jar");
 
     std::string gradleVersion = detectGradleVersion(projectPath);
     std::string gradleExecutable = "gradle";
+    std::string javaVersion = detectRequiredJavaVersion(projectPath);
 
-    if (hasWrapper) {
-        if (!javaHome.empty()) ensureJavaInstalled(javaHome, javaHome.substr(javaHome.find("java-") + 5, javaHome.find("-openjdk") - javaHome.find("java-") - 5));
-    } else {
-        std::string compatibleJava =
-        getCompatibleJavaVersion(
-            gradleVersion);
-
-        javaHome =
-            "/usr/lib/jvm/java-" +
-            compatibleJava +
-            "-openjdk-amd64";
-
-        ensureJavaInstalled(
-            javaHome,
-            compatibleJava
-        );
+    if (!hasWrapper) {
+        javaVersion = getCompatibleJavaVersion(gradleVersion);
 
         std::cout
             << "Using compatible Java "
-            << compatibleJava
+            << javaVersion
             << " for Gradle "
             << gradleVersion
             << "\n";
@@ -604,30 +514,12 @@ std::string Compiler::compileGradle(const std::string& projectPath) {
         std::cout << "Using Gradle version: "
                   << gradleVersion
                   << "\n";
+    } else if (javaVersion.empty()) {
+        javaVersion = getCompatibleJavaVersion(gradleVersion);
     }
 
-
-    if (javaHome.find("17") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "17");
-
-    }
-    else if (javaHome.find("11") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "11");
-
-    }
-    else if (javaHome.find("8") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "8");
-    }
-
-    std::string javaEnv;
-    if (!javaHome.empty() && std::filesystem::exists(javaHome)) {
-        javaEnv =
-            "export JAVA_HOME=" + javaHome +
-            " && export PATH=$JAVA_HOME/bin:$PATH && ";
-    }
+    const std::string javaEnv = WebEnvironmentManager::javaEnvFor(WebEnvironmentManager::jdkHome(
+        WebEnvironmentManager::normalizeJdkVersion(javaVersion)));
 
     if (hasWrapper) {
         cmd = "cd " + ShellQuote::quote(projectPath) +

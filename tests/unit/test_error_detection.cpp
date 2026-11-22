@@ -34,6 +34,16 @@ const std::string kNoDatabase =
     "Caused by: java.net.ConnectException: Connection refused\n";
 } // namespace
 
+TEST_CASE("error detection: JDK too new for Gradle is an environment problem, javac alone is not") {
+    const std::string gradle = "FAILURE: Build failed with an exception.\n* What went wrong:\n"
+        "Unsupported class file major version 69\nCaused by: org.codehaus.groovy.control.MultipleCompilationErrorsException\n";
+    const auto r = detect("java", gradle, true, "", false);
+    CHECK(contains(r.environment, "env_jdk_incompatible"));
+    CHECK(r.environmentCaused.size() == r.errors.size());
+    CHECK(ErrorDetection::environmentHint("env_jdk_incompatible").find("JAVA_HOME") != std::string::npos);
+    CHECK(!contains(detect("java", "error: invalid source release: 21\n", true, "", false).environment, "env_jdk_incompatible"));
+}
+
 TEST_CASE("detection: ordinary output of a working program raises nothing") {
     const std::string out =
         "Server started on port 8080\n"

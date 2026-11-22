@@ -221,13 +221,17 @@ echo "== kotlin: Spring Boot + Gradle (Kotlin DSL), Typfehler in Main.kt (./grad
 if command -v javac >/dev/null && command -v jar >/dev/null; then
     DIR="$WORK/kotlin"; mkdir -p "$DIR/out"
     cp "$ROOT/errorchecklist.txt" "$DIR/"; cp -r "$ROOT/tests/fixtures/kotlin_sample" "$DIR/proj"
-    OUT="$(cd "$DIR" && env -i PATH="$PATH" HOME="$HOME" OPENAI_API_KEY=$FAKE_OPENAI OPENAI_MODEL=mock-legacy \
+    # Ersatz-JDK 21 (das System-Java hat eine andere Version): der Build muss damit laufen, nicht mit dem System-Java
+    mkdir -p "$DIR/jvm/java-21-openjdk-test/bin" && printf '#!/bin/sh\n' > "$DIR/jvm/java-21-openjdk-test/bin/java" && chmod +x "$DIR/jvm/java-21-openjdk-test/bin/java"
+    OUT="$(cd "$DIR" && env -i PATH="$PATH" HOME="$HOME" JVM_DIR_OVERRIDE="$DIR/jvm" OPENAI_API_KEY=$FAKE_OPENAI OPENAI_MODEL=mock-legacy \
            OPENAI_BASE_URL=$BASE/kotlin/legacy timeout 300 "$BUGGY" --path "$DIR/proj" --fix "fix all errors" \
            --run-timeout 60 --json-out "$DIR/out/report.json" 2>&1)"
     RC=$?
     printf '%s\n' "$OUT" > "$WORK/kotlin.log"
     check kotlin "Komponente: gradle, spring-boot, java + kotlin" bash -c "grep -qE '^\. +\| backend +\| java:1 kotlin:1 +\| gradle +\| spring-boot' <<<\"\$0\"" "$OUT"
     check kotlin "Setup baut mit ./gradlew"    has "./gradlew build -x test"
+    check kotlin "JAVA_HOME = JDK 21 aus jvmToolchain" grep -qxF "$DIR/jvm/java-21-openjdk-test" "$DIR/proj/build/java_home"
+    check kotlin "kein JDK-Umgebungsproblem"   bash -c "! grep -q env_jdk_incompatible <<<\"\$0\"" "$OUT"
     check kotlin "Sprache java (JVM-Ablauf)"   has "[LANGUAGE] java"
     check kotlin "Kotlin-Fehler klassifiziert" has "- kotlin_type_mismatch"
     check kotlin "Datei und Zeile im Report"   python3 -I -c "import json,sys

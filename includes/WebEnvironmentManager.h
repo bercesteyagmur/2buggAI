@@ -21,6 +21,11 @@ public:
     static bool commandExists(const std::string& command);
     static bool aptInstall(const std::vector<std::string>& packages);
 
+    // JDK für Maven/Gradle-Builds (auch vom Fix-Loop genutzt): Verzeichnis zur Version suchen bzw. per apt installieren
+    static std::string normalizeJdkVersion(std::string version);
+    static std::string jdkHome(const std::string& version);
+    static std::string javaEnvFor(const std::string& home);   // "export JAVA_HOME=… PATH=… && "
+
     static std::vector<SetupStep> setupProject(const std::string& projectPath);
 
     // Erkannte Komponenten einrichten: DB (docker compose), Backend (JDK + Maven/Gradle), Frontend (npm)
