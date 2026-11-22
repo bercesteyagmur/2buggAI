@@ -148,6 +148,41 @@ TEST_CASE("detection: code errors next to an environment problem are still fixed
     CHECK(offline.environmentCaused.size() == offline.errors.size());
 }
 
+TEST_CASE("detection: only a failed quality task is quality_gate_failure; build files need a pointer in the error") {
+    const std::string spot = "> Task :compileJava\n> Task :spotbugsMain FAILED\n* What went wrong:\n"
+        "Execution failed for task ':spotbugsMain'.\n> A failure occurred while executing SpotBugsRunner (NullPointerException)\n";
+    const auto r = detect("java", spot, true, "", false);
+    CHECK(r.errors.size() == 1 && r.errors[0] == ErrorDetection::kQualityGate);
+    CHECK(ErrorDetection::qualityTasks(spot) == std::vector<std::string>{":spotbugsMain"});
+    CHECK(ErrorDetection::qualityTasks("Execution failed for task ':compileJava'.\nExecution failed for task ':checkstyleMain'.").empty());
+    CHECK(ErrorDetection::qualityTasks("Execution failed for task ':jacocoTestReport'.").empty());
+    CHECK(ErrorDetection::qualityTasks("Execution failed for task ':jacocoTestCoverageVerification'.").size() == 1);
+    const std::string mvn = "[ERROR] Failed to execute goal com.github.spotbugs:spotbugs-maven-plugin:4.8.3:check (default) on project x";
+    CHECK(ErrorDetection::qualityTasks(mvn).size() == 1);
+    CHECK(ErrorDetection::mavenSkipProperty(ErrorDetection::qualityTasks(mvn)[0]) == "spotbugs.skip");
+    CHECK(ErrorDetection::qualityTasks("[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.11:compile").empty());
+
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/src/Main.kt", "anything"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/build.gradle", "Task :spotbugsMain FAILED"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/build.gradle", "Build file '/p/build.gradle.kts' line: 3"));
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/build.gradle", "Build file '/p/build.gradle' line: 12\n* What went wrong"));
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/pom.xml", "[ERROR] /p/pom.xml @ line 5, column 3"));
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/Dockerfile", "failed to solve: Dockerfile:7"));
+}
+
+TEST_CASE("detection: Testcontainers tests without Docker are an environment problem, the build still compiled") {
+    const std::string out = "> Task :compileJava\n> Task :test FAILED\nAppTests > initializationError FAILED\n"
+        "    java.lang.IllegalStateException: Could not find a valid Docker environment.\n"
+        "Execution failed for task ':test'.\n> There were failing tests.\n";
+    const auto r = detect("java", out, true, "", false);
+    CHECK(contains(r.environment, "env_tests_need_docker"));
+    CHECK(r.environmentCaused.size() == r.errors.size());
+    CHECK(ErrorDetection::testsOnlyNeedDocker(out, r.environment));
+    CHECK(!ErrorDetection::testsOnlyNeedDocker(out + "Execution failed for task ':compileJava'.\n", r.environment));
+    // initializationError without Docker is an ordinary test error
+    CHECK(!contains(detect("java", "AppTests > initializationError FAILED\n", true, "", false).environment, "env_tests_need_docker"));
+}
+
 TEST_CASE("detection: a successful unittest run is no test failure") {
     CHECK(!containsTestFailure("....\n----------------------------------------------------------------------\nRan 4 tests in 0.001s\n\nOK\n"));
     CHECK(!containsTestFailure("Ran into a problem? No."));

@@ -53,6 +53,8 @@ java | uncaught_exception_main | detect_from_output | Exception in thread "main"
 # error code and no other category matched.
 general | unrecognized_build_failure | ai_presume | -
 general | unrecognized_runtime_failure | ai_presume | -
+# Set by ErrorDetection when only quality tasks (spotbugs*, checkstyle*, pmd*, spotlessCheck, sonar*, jacoco*Verification) failed: no fix attempt, build repeated without them
+general | quality_gate_failure | ai_presume | -
 
 # ---------------- ENVIRONMENT ----------------
 # detection_type "environment": a problem of the machine the program runs on, not of the code.
@@ -63,6 +65,9 @@ general | env_port_in_use | environment | Address already in use, EADDRINUSE, wa
 general | env_docker_not_running | environment | Cannot connect to the Docker daemon, Is the docker daemon running
 general | env_unknown_host | environment | UnknownHostException, Name or service not known, Temporary failure in name resolution, getaddrinfo ENOTFOUND, Could not resolve host
 general | env_command_not_found | environment | command not found
+general | env_jdk_missing | environment | env_jdk_missing:
+# Only together with "docker" in the output (ErrorDetection): Testcontainers tests without a Docker daemon; the code compiles
+general | env_tests_need_docker | environment | DockerClientProviderStrategy, Could not find a valid Docker environment, initializationError
 # Only with Gradle/Groovy/ClassReader in the output (ErrorDetection): the build tool runs on a JDK that is too new/old
 general | env_jdk_incompatible | environment | Unsupported class file major version, Unsupported Java, invalid source release
 

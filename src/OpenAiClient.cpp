@@ -494,6 +494,9 @@ OpenAIResult OpenAIClient::debug_report(const std::string& report_json) const {
     const std::string instructions =
         "You are a Senior Debugger. Analyze the JSON (debugger output, runtime errors, "
         "Valgrind output if available, detected errors). "
+        "Report only bugs that the log or the compiler output prove (file, line or message in the JSON). "
+        "Never report suspected bugs from reading the source code. "
+        "If the JSON has an analysis_scope, restrict the answer to that statement: Summary and Severity only, no Bugs section.\n"
         "Structure your response in Markdown with the following sections:\n\n"
         "## Summary\n"
         "A brief summary of the main issue (max 2 sentences).\n\n"

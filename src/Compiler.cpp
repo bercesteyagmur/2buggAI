@@ -2,6 +2,7 @@
 #include "ShellQuote.h"
 #include "ProcessRunner.h"
 #include "WebEnvironmentManager.h"
+#include "ErrorDetection.h"
 
 #include <filesystem>
 #include <iostream>
@@ -452,11 +453,25 @@ std::string Compiler::useBuildResult(const std::string& output, bool ok, const s
     return ok ? findJar(projectPath + (maven ? "/target" : "/build/libs")) : "";
 }
 
+void Compiler::excludeQualityTasks(const std::vector<std::string>& tasks) {
+    for (const auto& t : tasks) if (!isExcluded(t)) excludedQualityTasks.push_back(t);
+}
+
+bool Compiler::isExcluded(const std::string& task) const {
+    return std::find(excludedQualityTasks.begin(), excludedQualityTasks.end(), task) != excludedQualityTasks.end();
+}
+
 std::string Compiler::compileMaven(const std::string& projectPath) {
 
     // Immer das vom Projekt verlangte JDK, nie das System-Java
-    const std::string javaEnv = WebEnvironmentManager::javaEnvFor(WebEnvironmentManager::jdkHome(
-        WebEnvironmentManager::normalizeJdkVersion(detectRequiredJavaVersion(projectPath))));
+    const std::string javaVersion = WebEnvironmentManager::normalizeJdkVersion(detectRequiredJavaVersion(projectPath));
+    const std::string javaHome = WebEnvironmentManager::jdkHome(javaVersion);
+    if (javaHome.empty()) {
+        lastCompileOutput = WebEnvironmentManager::jdkMissing(javaVersion);
+        std::cout << lastCompileOutput;
+        return "";
+    }
+    const std::string javaEnv = WebEnvironmentManager::javaEnvFor(javaHome);
 
     std::string mvn = "mvn";
     if (std::filesystem::exists(projectPath + "/mvnw")) {
@@ -465,10 +480,13 @@ std::string Compiler::compileMaven(const std::string& projectPath) {
         WebEnvironmentManager::aptInstall({"maven"});
     }
 
+    std::string skips;
+    for (const auto& t : excludedQualityTasks) skips += " -D" + ErrorDetection::mavenSkipProperty(t) + "=true";
+
     std::string cmd =
     "cd " + ShellQuote::quote(projectPath) +
     " && " + javaEnv +
-    mvn + " clean install -DskipTests=false 2>&1";
+    mvn + " clean install -DskipTests=false" + skips + " 2>&1";
 
 
     std::cout << "Executing Maven build:\n" << cmd << "\n\n";
@@ -518,19 +536,22 @@ std::string Compiler::compileGradle(const std::string& projectPath) {
         javaVersion = getCompatibleJavaVersion(gradleVersion);
     }
 
-    const std::string javaEnv = WebEnvironmentManager::javaEnvFor(WebEnvironmentManager::jdkHome(
-        WebEnvironmentManager::normalizeJdkVersion(javaVersion)));
-
-    if (hasWrapper) {
-        cmd = "cd " + ShellQuote::quote(projectPath) +
-              " && " + javaEnv +
-              "chmod +x gradlew && ./gradlew build --stacktrace 2>&1";
-    } else {
-        cmd = "cd " + ShellQuote::quote(projectPath) +
-              " && " + javaEnv +
-                  gradleExecutable +
-     " build --stacktrace 2>&1";
+    javaVersion = WebEnvironmentManager::normalizeJdkVersion(javaVersion);
+    const std::string javaHome = WebEnvironmentManager::jdkHome(javaVersion);
+    if (javaHome.empty()) {
+        lastCompileOutput = WebEnvironmentManager::jdkMissing(javaVersion);
+        std::cout << lastCompileOutput;
+        return "";
     }
+    const std::string javaEnv = WebEnvironmentManager::javaEnvFor(javaHome);
+    std::string excludes;
+    for (const auto& t : excludedQualityTasks) excludes += " -x " + ShellQuote::quote(t);
+    // a daemon started with another JDK must not be reused
+    const std::string gradleArgs = " build --stacktrace" + excludes + " -Dorg.gradle.java.home=" + ShellQuote::quote(javaHome) + " 2>&1";
+
+    const std::string gradle = hasWrapper ? "./gradlew" : gradleExecutable;
+    cmd = "cd " + ShellQuote::quote(projectPath) + " && " + javaEnv + (hasWrapper ? "chmod +x gradlew && " : "") +
+          gradle + " --stop >/dev/null 2>&1; " + gradle + gradleArgs;
 
     std::cout << "Executing Gradle build:\n" << cmd << "\n\n";
 

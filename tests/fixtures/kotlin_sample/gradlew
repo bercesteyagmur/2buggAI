@@ -1,6 +1,7 @@
 #!/bin/sh
 # Stand-in for the Gradle wrapper (offline test, see README.md).
 cd "$(dirname "$0")" || exit 1
+[ "$1" = "--stop" ] && exit 0
 # Without JAVA_HOME the system Java (too new for this Gradle) would run: same failure as the real wrapper
 if [ ! -x "${JAVA_HOME:-/nonexistent}/bin/java" ]; then
     echo "FAILURE: Build failed with an exception."

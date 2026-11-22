@@ -24,6 +24,7 @@ public:
     // JDK für Maven/Gradle-Builds (auch vom Fix-Loop genutzt): Verzeichnis zur Version suchen bzw. per apt installieren
     static std::string normalizeJdkVersion(std::string version);
     static std::string jdkHome(const std::string& version);
+    static std::string jdkMissing(const std::string& version);   // Meldung env_jdk_missing
     static std::string javaEnvFor(const std::string& home);   // "export JAVA_HOME=… PATH=… && "
 
     static std::vector<SetupStep> setupProject(const std::string& projectPath);

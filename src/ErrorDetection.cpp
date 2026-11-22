@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <map>
+#include <filesystem>
 #include <regex>
 
 namespace {
@@ -34,6 +36,8 @@ std::vector<std::string> environmentProblems(const std::vector<ErrorCategory>& c
         // "invalid source release" etc. only count as JDK mismatch when the build tool itself crashed
         if (c.name == "env_jdk_incompatible" && text.find("gradle") == std::string::npos
             && text.find("groovy") == std::string::npos && text.find("classreader") == std::string::npos) continue;
+        // "initializationError" alone is an ordinary test error: only together with Docker (Testcontainers)
+        if (c.name == "env_tests_need_docker" && text.find("docker") == std::string::npos) continue;
         for (const auto& k : c.keywords) {
             if (!k.empty() && text.find(lower(k)) != std::string::npos) {
                 if (!contains(found, c.name)) found.push_back(c.name);
@@ -54,6 +58,9 @@ Result detect(const std::vector<ErrorCategory>& checklist, const std::string& la
     // Unknown failure: never "no errors" when the build failed or the program crashed.
     if (buildFailed && buildErrors.empty()) buildErrors.push_back(kUnrecognizedBuild);
     if (!buildFailed && runFailed && runErrors.empty()) runErrors.push_back(kUnrecognizedRuntime);
+
+    // Only quality tasks failed: one non-code failure instead of whatever the tool printed (spotbugs messages, ...)
+    if (buildFailed && !qualityTasks(buildOutput).empty()) buildErrors = {kQualityGate};
 
     const std::vector<std::string> buildEnv = environmentProblems(checklist, buildOutput, language);
     const std::vector<std::string> runEnv   = environmentProblems(checklist, runOutput, language);
@@ -88,6 +95,95 @@ static std::string busyPort(const std::string& output) {
     return "";
 }
 
+namespace {
+
+struct QualityTool { const char* task; const char* plugin; const char* skip; const char* report; };
+// task: Gradle task prefix (lower case); plugin: Maven plugin name; skip: Maven skip property; report: default folder
+const QualityTool kQualityTools[] = {
+    {"spotbugs", "spotbugs-maven-plugin", "spotbugs.skip", "spotbugs"},
+    {"checkstyle", "maven-checkstyle-plugin", "checkstyle.skip", "checkstyle"},
+    {"pmd", "maven-pmd-plugin", "pmd.skip", "pmd"},
+    {"spotless", "spotless-maven-plugin", "spotless.check.skip", "spotless"},
+    {"sonar", "sonar-maven-plugin", "sonar.skip", "sonar"},
+    {"jacoco", "jacoco-maven-plugin", "jacoco.skip", "jacoco"},
+    {"detekt", "detekt-maven-plugin", "detekt.skip", "detekt"},
+    {"ktlint", "ktlint-maven-plugin", "ktlint.skip", "ktlint"},
+};
+
+const QualityTool* qualityToolOf(const std::string& task) {
+    const std::string t = lower(task);
+    const std::string name = lower(task.substr(task.rfind(':') == std::string::npos ? 0 : task.rfind(':') + 1));
+    const bool mavenGoal = t.find("-plugin") != std::string::npos;   // Gradle: ":spotbugsMain", Maven: "g:spotbugs-maven-plugin:4.8:check"
+    for (const auto& q : kQualityTools) {
+        if (mavenGoal ? t.find(q.plugin) != std::string::npos : name.rfind(q.task, 0) == 0) {
+            // jacoco only as a verification (a coverage report task is not a gate); Maven: only the "check" goal
+            if (std::string(q.task) == "jacoco" && (mavenGoal ? name != "check" : name.find("verification") == std::string::npos)) return nullptr;
+            return &q;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+// Failed Gradle tasks / Maven goals named in the build output
+static std::vector<std::string> failedTasks(const std::string& output) {
+    std::vector<std::string> tasks;
+    static const std::regex re(R"(Execution failed for task '([^']+)'|> Task (\S+) FAILED|Failed to execute goal (\S+))");
+    for (std::sregex_iterator it(output.begin(), output.end(), re), end; it != end; ++it) {
+        const std::string task = (*it)[1].matched ? (*it)[1].str() : (*it)[2].matched ? (*it)[2].str() : (*it)[3].str();
+        if (!contains(tasks, task)) tasks.push_back(task);
+    }
+    return tasks;
+}
+
+std::vector<std::string> qualityTasks(const std::string& output) {
+    std::vector<std::string> tasks = failedTasks(output);
+    return std::all_of(tasks.begin(), tasks.end(), [](const std::string& t) { return qualityToolOf(t) != nullptr; })
+        ? tasks : std::vector<std::string>{};
+}
+
+bool testsOnlyNeedDocker(const std::string& output, const std::vector<std::string>& environment) {
+    if (!contains(environment, "env_tests_need_docker")) return false;
+    const std::vector<std::string> tasks = failedTasks(output);
+    return !tasks.empty() && std::all_of(tasks.begin(), tasks.end(), [](const std::string& t) {
+        const std::string name = lower(t.substr(t.rfind(':') == std::string::npos ? 0 : t.rfind(':') + 1));
+        return name == "test" || (name.size() > 4 && name.compare(name.size() - 4, 4, "test") == 0)   // :test, :integrationTest
+            || lower(t).find("surefire") != std::string::npos || lower(t).find("failsafe") != std::string::npos;
+    });
+}
+
+std::string mavenSkipProperty(const std::string& goal) {
+    const QualityTool* q = qualityToolOf(goal);
+    return q ? q->skip : "";
+}
+
+std::string qualityReport(const std::string& output, const std::string& root, const std::string& task) {
+    static const std::regex re(R"(report[^\n]{0,20}?(?:at|:)\s+(?:file://)?(\S*(?:build|target)/\S+))", std::regex::icase);
+    std::smatch m;
+    if (std::regex_search(output, m, re)) return m[1].str();
+    const QualityTool* q = qualityToolOf(task);
+    namespace fs = std::filesystem;
+    if (q) for (const char* base : {"build/reports/", "target/site/", "target/"}) {
+        std::error_code ec;
+        if (fs::exists(fs::path(root) / base / q->report, ec)) return std::string(base) + q->report;
+    }
+    return "";
+}
+
+bool buildFileFixAllowed(const std::string& filePath, const std::string& output) {
+    const std::string name = lower(std::filesystem::path(filePath).filename().string());
+    const bool buildFile = name == "build.gradle" || name == "build.gradle.kts" || name == "settings.gradle"
+                        || name == "settings.gradle.kts" || name == "pom.xml" || name == "gradle.properties"
+                        || name.rfind("docker-compose", 0) == 0 || name.rfind("dockerfile", 0) == 0;
+    if (!buildFile) return true;
+    // "Build file '/x/build.gradle' line: 12", "pom.xml @ line 5", "build.gradle.kts:12:3", "Dockerfile:7"
+    std::string escaped;
+    for (char c : name) escaped += std::string(std::strchr(".+*?^$()[]{}|\\", c) ? "\\" : "") + c;
+    const std::regex re(escaped + R"((?![\w.-])['"\]]?[^\n]{0,40}?(?::\[?\d+|line[: ]+\d+))", std::regex::icase);
+    return std::regex_search(output, re);
+}
+
 std::string environmentHint(const std::string& name, const std::string& output) {
     if (name == "env_port_in_use") {
         const std::string port = busyPort(output);
@@ -104,6 +200,10 @@ std::string environmentHint(const std::string& name, const std::string& output) 
          "Docker läuft nicht: Docker Desktop bzw. den Docker-Dienst starten, dann erneut ausführen."},
         {"env_unknown_host",
          "Hostname nicht auflösbar bzw. kein Netzwerk: Netzwerk/Proxy/Hostnamen prüfen."},
+        {"env_tests_need_docker",
+         "Die Tests brauchen Docker (Testcontainers): Docker starten bzw. Zugriff auf den Docker-Socket geben, dann erneut ausführen. Der Code kompiliert."},
+        {"env_jdk_missing",
+         "Das vom Projekt verlangte JDK fehlt und ließ sich nicht installieren: JDK per apt (sudo) installieren oder nach ~/.cache/buggai/jdk-<Version> entpacken."},
         {"env_jdk_incompatible",
          "Das Build-Tool läuft mit einem nicht passenden JDK: JAVA_HOME auf ein vom Projekt unterstütztes JDK setzen."},
         {"env_command_not_found",

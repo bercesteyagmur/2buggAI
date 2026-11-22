@@ -165,6 +165,15 @@ def replace_fix(user_prompt, name, old, new):
                        "success": False, "is_confident": False})
 
 
+def buildfile_fix(user_prompt, n):
+    """Szenario "buildfile": Versuch 1 will build.gradle.kts umschreiben (muss verworfen werden), danach der echte Fix."""
+    if n == 1:
+        path = [p for p, _ in request_files(user_prompt) if p.endswith("/build.gradle.kts")][0]
+        return json.dumps({"file_path": path, "fixed_code": "plugins {}\n", "new_errors": [],
+                           "success": True, "is_confident": True, "fix_explanation": "Plugins entfernen"})
+    return replace_fix(user_prompt, "Main.kt", 'val count: Int = "three"', "val count: Int = 3")
+
+
 def error_name(user_prompt):
     m = re.search(r"^Error name: (.*)$", user_prompt, re.M)
     return m.group(1) if m else ""
@@ -206,6 +215,8 @@ def answer(scenario, role, n, user_prompt):
             return 200, chat_response(report_fix(user_prompt))
         if scenario == "history":
             return 200, chat_response(history_fix(user_prompt, n))
+        if scenario == "buildfile":
+            return 200, chat_response(buildfile_fix(user_prompt, n))
         if scenario in DETECT_FIXES:
             fixes = DETECT_FIXES[scenario]
             return 200, chat_response(replace_fix(user_prompt, *fixes[min(n, len(fixes)) - 1]))
@@ -288,6 +299,8 @@ class Handler(BaseHTTPRequestHandler):
                     "files": [p for p, _ in request_files(user_prompt)],
                     "cross": "===== CROSS-COMPONENT CONTEXT =====" in user_prompt,
                     "prompt_chars": len(user_prompt),
+                    "analysis_scope": "analysis_scope" in user_prompt,
+                    "has_source": '"content"' in user_prompt and '"source_code"' in user_prompt,
                     "first_file": next((p for p, _ in request_files(user_prompt)), None)
                                   if "\n\nChecklist:\n" in user_prompt else None,
                     "explanation_language": (re.search(

@@ -245,6 +245,94 @@ else
     echo "  skip javac/jar fehlen"
 fi
 
+echo "== kotlin: JDK nicht installiert -> sudo scheitert, Download ohne root (sudo/curl sind Ersatzskripte)"
+if command -v javac >/dev/null && command -v jar >/dev/null; then
+    # jdk_case <name> <curl-ok|curl-fail>; setzt DIR/OUT
+    jdk_case() {
+        DIR="$WORK/$1"; mkdir -p "$DIR/out" "$DIR/bin" "$DIR/jvm" "$DIR/home" "$DIR/tarsrc/jdk-21.0.1+12/bin"
+        cp "$ROOT/errorchecklist.txt" "$DIR/"; cp -r "$ROOT/tests/fixtures/kotlin_sample" "$DIR/proj"
+        printf '#!/bin/sh\n' > "$DIR/tarsrc/jdk-21.0.1+12/bin/java"; chmod +x "$DIR/tarsrc/jdk-21.0.1+12/bin/java"
+        tar -czf "$DIR/jdk.tar.gz" -C "$DIR/tarsrc" jdk-21.0.1+12
+        printf '#!/bin/sh\necho "sudo $*" >> "%s/calls.log"\nexit 1\n' "$DIR" > "$DIR/bin/sudo"
+        if [ "$2" = curl-ok ]; then printf '#!/bin/sh\necho "curl $*" >> "%s/calls.log"\ncat "%s/jdk.tar.gz"\n' "$DIR" "$DIR" > "$DIR/bin/curl"
+        else printf '#!/bin/sh\necho "curl $*" >> "%s/calls.log"\nexit 22\n' "$DIR" > "$DIR/bin/curl"; fi
+        chmod +x "$DIR/bin/sudo" "$DIR/bin/curl"
+        OUT="$(cd "$DIR" && env -i PATH="$DIR/bin:$PATH" HOME="$DIR/home" JVM_DIR_OVERRIDE="$DIR/jvm" OPENAI_API_KEY=$FAKE_OPENAI OPENAI_MODEL=mock-legacy \
+               OPENAI_BASE_URL=$BASE/kotlin/legacy timeout 300 "$BUGGY" --path "$DIR/proj" --fix "fix all errors" \
+               --run-timeout 60 --json-out "$DIR/out/report.json" 2>&1 </dev/null)"
+        printf '%s\n' "$OUT" > "$WORK/$1.log"
+    }
+    jdk_case jdkdl curl-ok
+    check jdkdl "apt scheitert (sudo -n), kein Passwort-Versuch ohne Terminal" bash -c "grep -q '^sudo -n' '$DIR/calls.log' && ! grep -q '^sudo apt' '$DIR/calls.log'"
+    check jdkdl "Rootless-Download versucht"   grep -q 'adoptium.net/v3/binary/latest/21/' "$DIR/calls.log"
+    check jdkdl "[setup] JDK: ~/.cache/buggai/jdk-21" has "[setup] JDK: $DIR/home/.cache/buggai/jdk-21"
+    check jdkdl "JAVA_HOME = Download-JDK"      grep -qxF "$DIR/home/.cache/buggai/jdk-21" "$DIR/proj/build/java_home"
+    check jdkdl "Build mit -Dorg.gradle.java.home" has "-Dorg.gradle.java.home='$DIR/home/.cache/buggai/jdk-21'"
+
+    jdk_case jdkmiss curl-fail
+    check jdkmiss "Download versucht"           grep -q '^curl' "$DIR/calls.log"
+    check jdkmiss "env_jdk_missing gemeldet"    has "[UMGEBUNGSPROBLEM] env_jdk_missing"
+    check jdkmiss "kein Build mit falschem JDK" test ! -e "$DIR/proj/build/java_home"
+    check jdkmiss "kein Fix-Versuch"            bash -c "! grep -q -- '-> fixed' <<<\"\$0\"" "$OUT"
+else
+    echo "  skip javac/jar fehlen"
+fi
+
+echo "== kotlin: Qualitäts-Task (spotbugsMain) scheitert -> kein Fix-Versuch, Wiederholung ohne Task; Build-Datei-Vorschlag wird verworfen"
+if command -v javac >/dev/null && command -v jar >/dev/null; then
+    # quality_case <name> <scenario> <mit spotbugs-Fehler: 1|0>; setzt DIR/OUT/RC
+    quality_case() {
+        DIR="$WORK/$1"; mkdir -p "$DIR/out" "$DIR/jvm/java-21-openjdk-test/bin"
+        cp "$ROOT/errorchecklist.txt" "$DIR/"; cp -r "$ROOT/tests/fixtures/kotlin_sample" "$DIR/proj"
+        printf '#!/bin/sh\n' > "$DIR/jvm/java-21-openjdk-test/bin/java"; chmod +x "$DIR/jvm/java-21-openjdk-test/bin/java"
+        if [ "$3" = 1 ]; then
+            sed -i 's/val count: Int = "three"/val count: Int = 3/' "$DIR/proj/src/main/kotlin/demo/Main.kt"
+            # Ersatz-gradlew: spotbugsMain scheitert, solange der Task nicht per -x ausgeschlossen ist
+            sed -i '/^mkdir -p build && echo/a case "$*" in *"-x"*spotbugsMain*) ;; *) echo "> Task :compileKotlin"; echo "> Task :spotbugsMain FAILED"; echo "FAILURE: Build failed with an exception."; echo "* What went wrong:"; echo "Execution failed for task '"'"':spotbugsMain'"'"'."; echo "> SpotBugs rule violations were found. See the report at: file://$PWD/build/reports/spotbugs/main.html"; exit 1;; esac' "$DIR/proj/gradlew"
+        fi
+        if [ "$3" = 2 ]; then
+            # Ersatz-gradlew: Testcontainers-Tests scheitern ohne Docker, der Code kompiliert
+            sed -i '/^mkdir -p build && echo/a echo "> Task :compileKotlin"; echo "> Task :compileJava"; echo "> Task :test FAILED"; echo "DemoApplicationTests > initializationError FAILED"; echo "    java.lang.IllegalStateException: Could not find a valid Docker environment. Please see logs and check configuration"; echo "        at org.testcontainers.dockerclient.DockerClientProviderStrategy.test(DockerClientProviderStrategy.java:42)"; echo "FAILURE: Build failed with an exception."; echo "* What went wrong:"; echo "Execution failed for task '"'"':test'"'"'."; echo "> There were failing tests."; exit 1' "$DIR/proj/gradlew"
+            sed -i 's/val count: Int = "three"/val count: Int = 3/' "$DIR/proj/src/main/kotlin/demo/Main.kt"
+        fi
+        cp "$DIR/proj/build.gradle.kts" "$DIR/build.gradle.kts.orig"
+        OUT="$(cd "$DIR" && env -i PATH="$PATH" HOME="$HOME" JVM_DIR_OVERRIDE="$DIR/jvm" OPENAI_API_KEY=$FAKE_OPENAI OPENAI_MODEL=mock-legacy \
+               OPENAI_BASE_URL=$BASE/$2/legacy timeout 300 "$BUGGY" --path "$DIR/proj" --fix "fix all errors" \
+               --run-timeout 60 --json-out "$DIR/out/report.json" 2>&1 </dev/null)"
+        RC=$?
+        printf '%s\n' "$OUT" > "$WORK/$1.log"
+    }
+    quality_case quality quality 1
+    check quality "quality_gate_failure erkannt"  has "- quality_gate_failure"
+    check quality "Hinweis mit Task und Report"   has "quality gate failed: :spotbugsMain, Report: $DIR/proj/build/reports/spotbugs/main.html"
+    check quality "kein Fix-Versuch"              bash -c "! grep -q '^Attempt ' <<<\"\$0\"" "$OUT"
+    check quality "Wiederholung mit -x spotbugsMain" has "-x ':spotbugsMain'"
+    check quality "build.gradle.kts unverändert"  cmp -s "$DIR/proj/build.gradle.kts" "$DIR/build.gradle.kts.orig"
+    check quality "Build läuft durch (Jar), kein Absturz" bash -c "test -s '$DIR/proj/build/libs/app.jar' && test $RC -eq 0"
+    check quality "JSON-Report: quality_gate"     python3 -I -c "import json,sys
+r=json.load(open('$DIR/out/report.json'))
+sys.exit(0 if r['quality_gate'][0]['tasks']==[':spotbugsMain'] and r['detected_errors']==[] else 1)"
+
+    check quality "KI-Report nur mit analysis_scope, ohne Quellcode" reqs quality "any(r['role']=='report' and r['analysis_scope'] and not r['has_source'] for r in rows)"
+
+    quality_case dockertest dockertest 2
+    check dockertest "env_tests_need_docker als Umgebungsproblem" has "[UMGEBUNGSPROBLEM] env_tests_need_docker"
+    check dockertest "kein Fix-Versuch"             bash -c "! grep -q '^Attempt ' <<<\"\$0\"" "$OUT"
+    check dockertest "kompiliert, Tests brauchen Docker" has "kompiliert, Tests brauchen Docker"
+    check dockertest "JSON: build_status"           python3 -I -c "import json,sys
+r=json.load(open('$DIR/out/report.json'))
+sys.exit(0 if r.get('build_status')=='compiled, tests need Docker' else 1)"
+    check dockertest "KI-Report auf Umgebungsproblem beschränkt" reqs dockertest "any(r['role']=='report' and r['analysis_scope'] and not r['has_source'] for r in rows) and not any(r['role']=='debugger' for r in rows)"
+
+    quality_case buildfile buildfile 0
+    check buildfile "Vorschlag für build.gradle.kts verworfen" has "Fix für Build-/Konfigurationsdatei build.gradle.kts verworfen"
+    check buildfile "build.gradle.kts unverändert"  cmp -s "$DIR/proj/build.gradle.kts" "$DIR/build.gradle.kts.orig"
+    check buildfile "kein Versuch verbraucht: Fix im 1. Versuch" bash -c "grep -q '^Attempt 1/' <<<\"\$0\" && ! grep -q '^Attempt 2/' <<<\"\$0\" && grep -q -- '-> fixed' <<<\"\$0\"" "$OUT"
+    check buildfile "Main.kt korrigiert"            grep -qF 'val count: Int = 3' "$DIR/proj/src/main/kotlin/demo/Main.kt"
+else
+    echo "  skip javac/jar fehlen"
+fi
+
 echo "== Keys in keinem Log"
 check all "keine Fake-Keys in Ausgaben" bash -c "! grep -rqE '$FAKE_GEMINI|$FAKE_CLAUDE|$FAKE_OPENAI' '$WORK'/*.log"
 

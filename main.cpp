@@ -88,6 +88,7 @@ int main(int argc, char** argv) {
         const std::string reportRoot = fs::is_directory(targetPath)
             ? targetPath : fs::path(targetPath).parent_path().string();
         FixReportBuilder fixReport(reportRoot, pdfConfig.contextLines, pdfConfig.language);
+        nlohmann::json qualityGates = nlohmann::json::array();  // failed quality gates (report JSON)
         fixReport.setPipeline(LlmProvider::pipelineEnabled());
         const std::string explanationLanguage = pdfConfig.language == "en" ? "English" : "German";
 
@@ -973,10 +974,31 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Quality gate (spotbugs, checkstyle, ...): the code compiles, the rule check fails. Not a code
+            // bug: no fix attempt, build again without the failed quality tasks.
+            if (current == ErrorDetection::kQualityGate) {
+                const std::string buildOut = compiler.getLastCompileOutput();
+                const std::vector<std::string> tasks = ErrorDetection::qualityTasks(buildOut);
+                std::string names;
+                for (const auto& t : tasks) names += (names.empty() ? "" : ", ") + t;
+                const std::string reportPath = tasks.empty() ? "" : ErrorDetection::qualityReport(buildOut, reportRoot, tasks.front());
+                const std::string note = "quality gate failed: " + names + (reportPath.empty() ? "" : ", Report: " + reportPath);
+                std::cout << note << "\n";
+                fixReport.skipError(current, fixReport.tr(note + ". Kein Code-Fehler, kein Fix-Versuch; Build ohne diese Qualitäts-Tasks wiederholt.",
+                                                          note + ". Not a code bug, no fix attempt; build repeated without these quality tasks."));
+                qualityGates.push_back({{"tasks", tasks}, {"report", reportPath}, {"note", note}});
+                const bool known = tasks.empty() || std::any_of(tasks.begin(), tasks.end(), [&](const std::string& t) { return compiler.isExcluded(t); });
+                compiler.excludeQualityTasks(tasks);
+                if (known) giveUp.push_back(current);  // excluding did not help: no endless loop
+                detectedErrors = redetect();
+                continue;
+            }
+
             round++;
             bool fixed = false;
             const int reportId = fixReport.beginError(current);
             std::vector<std::string> history;  // failed attempts for this error, sent with the next request
+            int discarded = 0;                 // proposals for build files that were dropped (no attempt used)
 
             int budget = MAX_ITER;  // an attempt that makes progress earns one more (up to MAX_ATTEMPTS)
             for (int attempt = 1; attempt <= budget; ++attempt) {
@@ -1019,6 +1041,18 @@ int main(int argc, char** argv) {
                         std::cout << "  -> Fix verworfen, ein neuer Versuch ändert daran nichts. Fix-Loop für " << current << " abgebrochen.\n";
                         break;
                     }
+                    continue;
+                }
+
+                // Build / configuration files only when the error output points at exactly that file;
+                // otherwise the proposal is dropped without using up an attempt.
+                if (!ErrorDetection::buildFileFixAllowed(fix_res.file_path, error_output)) {
+                    std::cout << "  -> Fix für Build-/Konfigurationsdatei " << fs::path(fix_res.file_path).filename().string()
+                              << " verworfen: die Fehlermeldung verweist nicht auf diese Datei.\n";
+                    history.push_back(FixHistory::describeAttempt(attempt, fix_res.file_path, fix_res.explanation.fix,
+                        "discarded (build/configuration files may only be changed when the error message points at that file; fix the source code instead)", ""));
+                    if (++discarded > 3) break;
+                    --attempt;
                     continue;
                 }
 
@@ -1221,6 +1255,10 @@ int main(int argc, char** argv) {
                 withEnv["environment_problems"] = envList;
                 withEnv["environment_caused_errors"] = std::vector<std::string>(
                     detection.environmentCaused.begin(), detection.environmentCaused.end());
+                if (ErrorDetection::testsOnlyNeedDocker(compiler.getLastCompileOutput(), detection.environment)) {
+                    withEnv["build_status"] = "compiled, tests need Docker";
+                    std::cout << "\n[BUILD] kompiliert, Tests brauchen Docker (env_tests_need_docker)\n";
+                }
                 withEnv["environment_note"] =
                     "These errors come from the environment the program ran in (not from the code). "
                     "They were not fixed in code; recommend fixing the environment.";
@@ -1238,6 +1276,7 @@ int main(int argc, char** argv) {
                 final_json["language"] = language;
                 final_json["compile_output"] = compiler.getLastCompileOutput();
                 final_json["fix_report"] = fixReportJson;
+                if (!qualityGates.empty()) final_json["quality_gate"] = qualityGates;
                 final_json["components"] = components;
 
             std::ofstream out(parser.getJsonOutFile());
@@ -1272,7 +1311,27 @@ int main(int argc, char** argv) {
 
         // OpenAI Debug
         OpenAIClient client;
-        OpenAIResult r = client.debug_report(report);
+        // Environment problem, quality gate or no errors: the analysis says only that. The source code is
+        // not sent, so the model has nothing to search for guessed bugs.
+        std::string analysisInput = report;
+        {
+            std::string scope;
+            const bool envOnly = !detection.environment.empty() && std::all_of(detectedErrors.begin(), detectedErrors.end(),
+                [&](const std::string& e) { return detection.environmentCaused.count(e) > 0; });
+            if (detectedErrors.empty() && !qualityGates.empty())
+                scope = "quality_gate_failure: only quality tasks failed, the code compiles (see quality_gate). State exactly this.";
+            else if (detectedErrors.empty())
+                scope = "No errors remain. State this; fix_report lists what was fixed.";
+            else if (envOnly)
+                scope = "The result is an environment problem, not a code bug (see environment_problems). State exactly this and how to fix the environment.";
+            nlohmann::json j = nlohmann::json::parse(report, nullptr, false);
+            if (!scope.empty() && j.is_object()) {
+                j["source_code"] = nullptr;
+                j["analysis_scope"] = scope + " Do not look for further bugs and do not write a Bugs section.";
+                analysisInput = j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+            }
+        }
+        OpenAIResult r = client.debug_report(analysisInput);
 
         if (r.http_status >= 200 && r.http_status < 300) {
             std::cout << "\n===== DEBUG REPORT (OpenAI) =====\n";
@@ -1291,6 +1350,7 @@ int main(int argc, char** argv) {
                     final_json["language"] = language;
                     final_json["compile_output"] = compiler.getLastCompileOutput();
                     final_json["fix_report"] = fixReportJson;
+                    if (!qualityGates.empty()) final_json["quality_gate"] = qualityGates;
                     final_json["components"] = components;
                     final_json["ai_analysis"] = r.text;  // Markdown-Text vom AI
 

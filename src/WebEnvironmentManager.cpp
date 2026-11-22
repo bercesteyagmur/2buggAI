@@ -12,6 +12,7 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <unistd.h>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -93,13 +94,50 @@ std::string WebEnvironmentManager::normalizeJdkVersion(std::string v) {
     return !v.empty() && std::all_of(v.begin(), v.end(), ::isdigit) ? v : "17";
 }
 
-// JDK-Verzeichnis zur Version (JVM_DIR_OVERRIDE überschreibt /usr/lib/jvm, für Tests); fehlt es: apt install
+// JDK-Verzeichnis zur Version (JVM_DIR_OVERRIDE ersetzt /usr/lib/jvm, für Tests). Reihenfolge: suchen,
+// apt (sudo -n; scheitert das und stdin ist ein Terminal, fragt sudo selbst nach dem Passwort),
+// Temurin ohne root nach ~/.cache/buggai/jdk-N. "" = kein JDK verfügbar (nie auf das System-Java ausweichen).
 std::string WebEnvironmentManager::jdkHome(const std::string& version) {
+    static std::map<std::string, std::string> known;   // kein zweiter Install-/Download-Versuch je Version
+    const auto hit = known.find(version);
+    if (hit != known.end()) return hit->second;
+
     const char* base = std::getenv("JVM_DIR_OVERRIDE");
+    const char* userHome = std::getenv("HOME");
+    const std::string cache = userHome && *userHome ? std::string(userHome) + "/.cache/buggai/jdk-" + version : "";
     const std::string find = "ls -d " + ShellQuote::quote(base ? base : "/usr/lib/jvm") + "/java-" + version + "-openjdk-* 2>/dev/null | head -n 1";
-    std::string home = trim(readCommandOutput(find));
-    if (home.empty() && aptInstall({"openjdk-" + version + "-jdk-headless"})) home = trim(readCommandOutput(find));
-    return home;
+    auto locate = [&]() {
+        std::string home = trim(readCommandOutput(find));
+        if (home.empty() && !cache.empty() && access((cache + "/bin/java").c_str(), X_OK) == 0) home = cache;
+        return home;
+    };
+
+    std::string home = locate();
+    if (home.empty()) {
+        const std::string pkg = "openjdk-" + version + "-jdk-headless";
+        std::cout << "Installing: " << pkg << "\n";
+        if (system(("sudo -n apt-get update -qq && sudo -n apt-get install -y " + pkg).c_str()) != 0 && isatty(STDIN_FILENO)) {
+            std::cout << "sudo -n failed, retrying with sudo password prompt\n";
+            if (system(("sudo apt-get update -qq && sudo apt-get install -y " + pkg).c_str()) != 0) {}  // Ergebnis zählt erst beim erneuten Suchen
+        }
+        home = locate();
+    }
+    if (home.empty() && !cache.empty()) {
+        const std::string arch = trim(readCommandOutput("uname -m")) == "aarch64" ? "aarch64" : "x64";
+        std::cout << "No root install possible, downloading Temurin " << version << " to " << cache << "\n";
+        const std::string q = ShellQuote::quote(cache);
+        if (system(("mkdir -p " + q + " && curl -fsSL https://api.adoptium.net/v3/binary/latest/" + version + "/ga/linux/" + arch
+                    + "/jdk/hotspot/normal/eclipse | tar -xz -C " + q + " --strip-components=1 || { rm -rf " + q + "; false; }").c_str()) != 0) {}
+        home = locate();
+    }
+    if (!home.empty()) std::cout << "[setup] JDK: " << home << "\n";
+    return known[version] = home;
+}
+
+// Text mit dem Schlüsselwort des Checklisten-Eintrags env_jdk_missing (Umgebungsproblem, kein Fix-Versuch)
+std::string WebEnvironmentManager::jdkMissing(const std::string& version) {
+    return "env_jdk_missing: JDK " + version + " nicht verfügbar (apt install openjdk-" + version + "-jdk-headless und Download nach ~/.cache/buggai/jdk-"
+           + version + " fehlgeschlagen). Kein Build mit dem System-Java.\n";
 }
 
 std::string WebEnvironmentManager::javaEnvFor(const std::string& home) {
@@ -692,7 +730,7 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
         const std::string version = normalizeJdkVersion(c.version.rfind("java ", 0) == 0 ? c.version.substr(5) : "");
         const std::string home = jdkHome(version);
         if (!add(fixedStep("backend " + c.path + ": JDK " + version, "ls /usr/lib/jvm", !home.empty(),
-                           home.empty() ? "JDK " + version + " nicht gefunden, apt install openjdk-" + version + "-jdk-headless fehlgeschlagen" : home), true)) {
+                           home.empty() ? jdkMissing(version) : home), true)) {
             continue;
         }
         const std::string javaEnv = javaEnvFor(home);
@@ -704,7 +742,8 @@ std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string&
             aptInstall({maven ? "maven" : "gradle"});
         }
         add(runStep("backend " + c.path + ": " + c.build + " build", dir.string(),
-                    javaEnv + tool + (maven ? " -B package -DskipTests" : " build -x test")));
+                    javaEnv + (maven ? tool + " -B package -DskipTests"
+                   : (hasWrapper ? tool + " --stop >/dev/null 2>&1; " : "") + tool + " build -x test -Dorg.gradle.java.home=" + ShellQuote::quote(home))));
     }
 
     for (const auto& c : components) {

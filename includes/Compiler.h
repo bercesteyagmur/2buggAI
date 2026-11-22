@@ -15,6 +15,7 @@ class Compiler {
 
 private:
     std::string lastCompileOutput;
+    std::vector<std::string> excludedQualityTasks;
 
 public:
     std::string compileIfNeeded(const std::string& targetPath);
@@ -30,6 +31,10 @@ public:
 
     std::string compileMaven(const std::string& projectPath);
     std::string compileGradle(const std::string& projectPath);
+
+    // Quality gate failed: later Maven/Gradle builds skip these tasks/goals (Gradle -x, Maven -D<plugin>.skip=true)
+    void excludeQualityTasks(const std::vector<std::string>& tasks);
+    bool isExcluded(const std::string& task) const;
 
 };
 
