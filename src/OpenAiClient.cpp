@@ -502,6 +502,8 @@ OpenAIResult OpenAIClient::debug_report(const std::string& report_json) const {
         "Report only bugs that the log or the compiler output prove (file, line or message in the JSON). "
         "Never report suspected bugs from reading the source code. "
         "If the JSON has an analysis_scope, restrict the answer to that statement: Summary and Severity only, no Bugs section.\n"
+        "The JSON field fix_attempts is the number of fix attempts in this run. If it is 0, nothing was fixed or changed: "
+        "do not mention a fix_report, fixes or errors that were fixed earlier.\n"
         "Structure your response in Markdown with the following sections:\n\n"
         "## Summary\n"
         "A brief summary of the main issue (max 2 sentences).\n\n"

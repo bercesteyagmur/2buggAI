@@ -295,7 +295,7 @@ if command -v javac >/dev/null && command -v jar >/dev/null; then
             sed -i '/^mkdir -p build && echo/a echo "> Task :compileKotlin"; echo "> Task :compileJava"; echo "> Task :test FAILED"; echo "DemoApplicationTests > initializationError FAILED"; echo "    java.lang.IllegalStateException: Could not find a valid Docker environment. Please see logs and check configuration"; echo "        at org.testcontainers.dockerclient.DockerClientProviderStrategy.test(DockerClientProviderStrategy.java:42)"; echo "FAILURE: Build failed with an exception."; echo "* What went wrong:"; echo "Execution failed for task '"'"':test'"'"'."; echo "> There were failing tests."; exit 1' "$DIR/proj/gradlew"
             sed -i 's/val count: Int = "three"/val count: Int = 3/' "$DIR/proj/src/main/kotlin/demo/Main.kt"
         fi
-        if [ "$3" = 3 ] || [ "$3" = 4 ]; then
+        if [ "$3" = 3 ] || [ "$3" = 4 ] || [ "$3" = 5 ]; then
             sed -i 's/val count: Int = "three"/val count: Int = 3/' "$DIR/proj/src/main/kotlin/demo/Main.kt"
         fi
         JAVA_STUB="$DIR/jvm/java-21-openjdk-test/bin/java"
@@ -306,6 +306,10 @@ if command -v javac >/dev/null && command -v jar >/dev/null; then
         if [ "$3" = 4 ]; then
             # vor dem Fix ein gewöhnlicher Absturz, nach dem Fix (Marker "patched" in Main.kt) meldet er eine nicht erreichbare Datenbank
             printf '%s\n' '#!/bin/sh' "if grep -q patched '$DIR/proj/src/main/kotlin/demo/Main.kt'; then echo 'Exception in thread \"main\" java.lang.IllegalStateException: Connection refused'; else echo 'Exception in thread \"main\" java.lang.IllegalStateException: boom'; fi" 'exit 1' > "$JAVA_STUB"
+        fi
+        if [ "$3" = 5 ]; then
+            # kein Code-Fehler: das Programm endet mit Exit 0, im Log steht aber eine nicht erreichbare Datenbank
+            printf '%s\n' '#!/bin/sh' 'echo "WARN could not connect to server: Connection refused"' 'exit 0' > "$JAVA_STUB"
         fi
         cp "$DIR/proj/src/main/kotlin/demo/Main.kt" "$DIR/Main.kt.orig"
         cp "$DIR/proj/build.gradle.kts" "$DIR/build.gradle.kts.orig"
@@ -363,6 +367,16 @@ sys.exit(0 if r.get('build_status')=='compiled, tests need Docker' else 1)"
     check envafter "nicht 'could not be fixed'"      hasnt "error(s) could not be fixed"
     check envafter "kein Attempt 2"                 hasnt "Attempt 2/"
     check envafter "Änderung zurückgesetzt"         cmp -s "$DIR/proj/src/main/kotlin/demo/Main.kt" "$DIR/Main.kt.orig"
+
+    # Kein Code-Fehler, aber env_service_unreachable: Report ohne Quelltext, klein, mit 0 Fix-Versuchen als Fakt
+    quality_case envonly envonly 5
+    check envonly "No known errors detected"        has "No known errors detected"
+    check envonly "env_service_unreachable gemeldet" has "[UMGEBUNGSPROBLEM] env_service_unreachable"
+    check envonly "kein Fix-Versuch"                bash -c "! grep -q '^Attempt ' <<<\"\$0\"" "$OUT"
+    check envonly "Report-Request: analysis_scope, ohne Quelltext" reqs envonly "any(r['role']=='report' and r['analysis_scope'] and not r['has_source'] for r in rows)"
+    check envonly "Report-Request kleiner als 5000 Zeichen" reqs envonly "all(r['prompt_chars']<5000 for r in rows if r['role']=='report') and any(r['role']=='report' for r in rows)"
+    check envonly "fix_attempts = 0 im Report-Request" reqs envonly "any(r['role']=='report' and r['fix_attempts_zero'] for r in rows)"
+    check envonly "0 Debugger-Aufrufe"              reqs envonly "not any(r['role']=='debugger' for r in rows)"
 
     # Agent-Pipeline: der verworfene Build-Datei-Fix darf weder Reviewer noch Verifier erreichen
     quality_case buildfilepipe buildfilepipe 0 pipeline

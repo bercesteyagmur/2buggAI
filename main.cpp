@@ -826,6 +826,7 @@ int main(int argc, char** argv) {
             }
         }
         // Fix Loop
+        int fixAttempts = 0;         // calls of the fix model in this run (a fact for the final report)
         bool anyFixApplied = false;  // then the final report needs fresh code and debugger output
     if (!detectedErrors.empty()) {
 
@@ -1031,6 +1032,7 @@ int main(int argc, char** argv) {
                 fix_req.previous_attempts = history;
                 fix_req.guard_build_files = true;  // WebPipeline/StackPipeline do not use the build-file rule
 
+                ++fixAttempts;
                 FixResult fix_res = fixClient.fix_code(fix_req);
                 if (fix_res.abort_code != 0) {
                     std::cerr << "\n[ABBRUCH] " << fix_res.abort_reason
@@ -1354,18 +1356,23 @@ int main(int argc, char** argv) {
             std::string scope;
             const bool envOnly = !detection.environment.empty() && std::all_of(detectedErrors.begin(), detectedErrors.end(),
                 [&](const std::string& e) { return detection.environmentCaused.count(e) > 0; });
+            const std::string envScope = "The result is an environment problem, not a code bug (see environment_problems). "
+                                         "State exactly this and how to fix the environment.";
             if (detectedErrors.empty() && !qualityGates.empty())
                 scope = "quality_gate_failure: only quality tasks failed, the code compiles (see quality_gate). State exactly this.";
+            else if (detectedErrors.empty() && !detection.environment.empty())
+                scope = envScope + " No code error was detected.";   // "No known errors detected" followed by an env_* case
             else if (detectedErrors.empty())
-                scope = "No errors remain. State this; fix_report lists what was fixed.";
+                scope = "No errors remain. State this.";
             else if (envOnly)
-                scope = "The result is an environment problem, not a code bug (see environment_problems). State exactly this and how to fix the environment.";
+                scope = envScope;
             nlohmann::json j = nlohmann::json::parse(report, nullptr, false);
+            if (j.is_object()) j["fix_attempts"] = fixAttempts;
             if (!scope.empty() && j.is_object()) {
                 j["source_code"] = nullptr;
                 j["analysis_scope"] = scope + " Do not look for further bugs and do not write a Bugs section.";
-                analysisInput = j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
             }
+            if (j.is_object()) analysisInput = j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
         }
         OpenAIResult r = client.debug_report(analysisInput);
 

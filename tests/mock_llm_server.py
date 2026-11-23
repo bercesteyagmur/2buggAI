@@ -302,6 +302,7 @@ class Handler(BaseHTTPRequestHandler):
                     "cross": "===== CROSS-COMPONENT CONTEXT =====" in user_prompt,
                     "prompt_chars": len(user_prompt),
                     "analysis_scope": "analysis_scope" in user_prompt,
+                    "fix_attempts_zero": '"fix_attempts": 0' in user_prompt,
                     "has_source": '"content"' in user_prompt and '"source_code"' in user_prompt,
                     "first_file": next((p for p, _ in request_files(user_prompt)), None)
                                   if "\n\nChecklist:\n" in user_prompt else None,
