@@ -171,12 +171,22 @@ std::string qualityReport(const std::string& output, const std::string& root, co
     return "";
 }
 
-bool buildFileFixAllowed(const std::string& filePath, const std::string& output) {
+bool buildFileFixAllowed(const std::string& filePath, const std::string& output, const std::string& errorName) {
     const std::string name = lower(std::filesystem::path(filePath).filename().string());
+    auto starts = [&](const char* p) { return name.rfind(p, 0) == 0; };
+    auto ends = [&](const std::string& e) { return name.size() >= e.size() && name.compare(name.size() - e.size(), e.size(), e) == 0; };
     const bool buildFile = name == "build.gradle" || name == "build.gradle.kts" || name == "settings.gradle"
                         || name == "settings.gradle.kts" || name == "pom.xml" || name == "gradle.properties"
-                        || name.rfind("docker-compose", 0) == 0 || name.rfind("dockerfile", 0) == 0;
+                        || starts("docker-compose") || starts("dockerfile")
+                        || name == "package.json" || name == "package-lock.json" || name == "angular.json"
+                        || (starts("tsconfig") && ends(".json"))
+                        || ((starts("vite.config") || starts("webpack.config")))
+                        || (starts("application") && (ends(".properties") || ends(".yml") || ends(".yaml")));
     if (!buildFile) return true;
+    // The fix of these errors lies in the build file itself (missing Main-Class, dependency not packaged).
+    const bool buildFixCategory = errorName == "missing_main_manifest" || errorName == "class_not_found"
+                               || errorName == "jdbc_driver_missing";
+    if (buildFixCategory && (name == "pom.xml" || name == "build.gradle" || name == "build.gradle.kts")) return true;
     // "Build file '/x/build.gradle' line: 12", "pom.xml @ line 5", "build.gradle.kts:12:3", "Dockerfile:7"
     std::string escaped;
     for (char c : name) escaped += std::string(std::strchr(".+*?^$()[]{}|\\", c) ? "\\" : "") + c;

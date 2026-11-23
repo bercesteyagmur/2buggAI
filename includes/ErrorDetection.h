@@ -57,8 +57,10 @@ std::string mavenSkipProperty(const std::string& goal);
 std::string qualityReport(const std::string& buildOutput, const std::string& root, const std::string& task);
 
 // Build / configuration files (build.gradle(.kts), settings.gradle(.kts), pom.xml, gradle.properties, docker-compose*,
-// Dockerfile*) may only be changed when the error output points at exactly that file (name with line number).
+// Dockerfile*, package.json, package-lock.json, tsconfig*.json, angular.json, vite/webpack config,
+// application*.properties/yml) may only be changed when the error output points at exactly that file (name with line number).
+// Exception: pom.xml / build.gradle(.kts) for missing_main_manifest, class_not_found, jdbc_driver_missing (errorName).
 // Every other file: true.
-bool buildFileFixAllowed(const std::string& filePath, const std::string& errorOutput);
+bool buildFileFixAllowed(const std::string& filePath, const std::string& errorOutput, const std::string& errorName = "");
 
 } // namespace ErrorDetection

@@ -26,6 +26,7 @@ struct FixRequest {
     // Optional. Earlier attempts for the same error that did not remove it (see
     // FixHistory::describeAttempt), so the model does not repeat a fix that failed.
     std::vector<std::string> previous_attempts;
+    bool guard_build_files = false;  // build-file rule (ErrorDetection::buildFileFixAllowed) before Reviewer/Verifier; set by the legacy fix loop only
 };
 
 // Explanation fields of the Debugger answer (for the report). Every field may be empty:
@@ -72,6 +73,9 @@ struct FixResult {
     // The same request would be rejected the same way (path not in the request, no change):
     // the fix loop stops for this error instead of paying for more attempts.
     bool retry_pointless = false;
+    // The proposal changes a build / configuration file the error message does not point at
+    // (ErrorDetection::buildFileFixAllowed): dropped before Reviewer / Verifier, no attempt is used.
+    bool build_file_discarded = false;
     // A model call failed for good: the fix loop stops completely (no more tokens spent).
     // abort_code is the exit code: 2 = wrong key / model name (HTTP 401/403/404, like a missing
     // pipeline configuration), 3 = model unreachable after all retries.

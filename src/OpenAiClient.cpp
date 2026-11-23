@@ -1,4 +1,5 @@
 #include "OpenAiClient.h"
+#include "ErrorDetection.h"
 #include "UnifiedDiff.h"
 #include <algorithm>
 #include <cctype>
@@ -44,8 +45,11 @@ const char* const FIX_INSTRUCTIONS =
     "Fix the root cause in the file where it belongs: when the error comes from the build or packaging "
     "configuration (for example a JAR without Main-Class, or a dependency such as a JDBC driver that is "
     "declared but missing from the runtime classpath / not packaged into the executable JAR), change the "
-    "build file (pom.xml, build.gradle, package.json, ...) if it is one of the provided files, instead of "
-    "working around it in source code. "
+    "build file (pom.xml, build.gradle) if it is one of the provided files, instead of working around it in "
+    "source code. Otherwise change build and configuration files (pom.xml, build.gradle, settings.gradle, "
+    "gradle.properties, package.json, package-lock.json, tsconfig*.json, angular.json, vite/webpack config, "
+    "application*.properties/yml, Dockerfile, docker-compose*) ONLY when the error message names exactly that "
+    "file with a line number; a proposal for any other build or configuration file is discarded. "
     "new_errors should only contain errors that are listed in the checklist. "
     "affected_lines are the line numbers of the faulty lines in the ORIGINAL file (before your fix). "
     "Respond in English.";
@@ -112,13 +116,14 @@ std::string category_hint(const FixRequest& req) {
 
     if (req.error_name == "missing_main_manifest") {
         return "Hint: the program is started with `java -jar` on the JAR built from " + buildFile +
-               ". Set the Main-Class in " + buildFile + " (the class with `public static void main`; "
+               ". Build files are normally only changed when the error message names them with a line; this error is the exception: the fix is in " + buildFile + ". Set the Main-Class in " + buildFile + " (the class with `public static void main`; "
                "without a package declaration the name is just the class name).\n\n";
     }
     if (req.error_name == "class_not_found" || req.error_name == "jdbc_driver_missing") {
         return "Hint: the program is started with `java -jar` on the JAR built from " + buildFile +
                ". If the missing class or JDBC driver belongs to a dependency that is declared in " + buildFile +
-               ", it is on the build classpath but NOT inside the JAR. Then the fix belongs in " + buildFile + ": " +
+               ", it is on the build classpath but NOT inside the JAR. Build files are normally only changed when the error "
+               "message names them with a line; this error is the exception. Then the fix belongs in " + buildFile + ": " +
                (maven ? "add the maven-shade-plugin (goal shade, phase package) with a ManifestResourceTransformer "
                         "that sets the mainClass and a ServicesResourceTransformer, so the dependencies and the "
                         "JDBC driver registration are packaged into the JAR."
@@ -134,7 +139,7 @@ std::string previous_attempts_block(const FixRequest& req) {
     std::string s =
         "Previous attempts for this error that did NOT solve it. Applied attempts are still in the "
         "source code below unless the result says they were reverted. Do not repeat them: find the real "
-        "root cause, it may be in a different file (for example the build file).\n";
+        "root cause, it may be in a different file (a build file only if the error message names it with a line).\n";
     for (const auto& a : req.previous_attempts) s += a;
     return s + "\n";
 }
@@ -574,6 +579,13 @@ FixResult failed_fix(const std::string& reason) {
     return failed_fix(FixResult{}, reason);
 }
 
+// Build / configuration file the error message does not point at: the proposal is dropped (fix loop: no attempt used).
+bool build_file_rejected(const FixRequest& req, FixResult& fix) {
+    if (!req.guard_build_files || ErrorDetection::buildFileFixAllowed(fix.file_path, req.error_output, req.error_name)) return false;
+    fix.build_file_discarded = true;
+    return true;
+}
+
 // A model call that failed for good ends the whole fix loop: HTTP 401/403/404 (wrong key or model
 // name, exit 2 like a missing pipeline configuration) or no answer after all retries (exit 3).
 // Returns true and fills result when that is the case.
@@ -609,6 +621,7 @@ FixResult OpenAIClient::fix_code_single(const FixRequest& req) const {
         failed.retry_pointless = result.retry_pointless;
         return failed;
     }
+    if (result.success && build_file_rejected(req, result)) return failed_fix(result, "Build-/Konfigurationsdatei nicht erlaubt");
     if (!result.success) result.failure_reason = "Modell meldet success=false";
     return result;
 }
@@ -639,6 +652,8 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
         return failed_fix(fix, "Debugger meldet success=false");
     }
     std::cout << "  " << dbgTag << " Fix für " << fix.file_path << "\n";
+    // Before Reviewer and Verifier: a discarded proposal must not cost further model calls.
+    if (build_file_rejected(req, fix)) return failed_fix(fix, "Build-/Konfigurationsdatei nicht erlaubt");
 
     std::string diff = unified_diff(target->content, fix.fixed_code, target->path);
     if (diff.empty()) {

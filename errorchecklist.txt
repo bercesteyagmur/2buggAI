@@ -120,12 +120,6 @@ general | null_pointer | detect_from_output | null_pointer
 
 general | invalid_type_cast | detect_from_output | invalid_type_cast
 
-general | `null_pointer` | detect_from_output | `null_pointer`
-
-general | `type_confusion` | detect_from_output | `type_confusion`
-
-general | `resource_leak` | detect_from_output | `resource_leak`
-
 general | type_confusion | detect_from_output | type_confusion
 
 general | resource_leak | detect_from_output | resource_leak
@@ -168,44 +162,6 @@ general | out_of_bounds | detect_from_output | out_of_bounds
 
 general | undefined_variable | detect_from_output | undefined_variable
 
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | `optional_no_such_element` | detect_from_output | `optional_no_such_element`
-
-general | `optional_no_such_element` | detect_from_output | `optional_no_such_element`
-
-general | `optional_no_such_element` | detect_from_output | `optional_no_such_element`
-
-general | `incorrect_logic` | detect_from_output | `incorrect_logic`
-
-general | `dependency_injection_misuse` | detect_from_output | `dependency_injection_misuse`
-
 general | build_configuration | detect_from_output | build_configuration
 
 general | permissions | ai_presume | -
@@ -234,33 +190,11 @@ java | incorrect_file_path_usage | detect_from_output | incorrect_file_path_usag
 
 java | uninitialized_variable | detect_from_output | uninitialized_variable
 
-java | logic_error, infinite_loop_risk | detect_from_output | logic_error, infinite_loop_risk
-
-java | logic_error, infinite_loop_risk | detect_from_output | logic_error, infinite_loop_risk
-
-java | logic_error, infinite_loop_risk | detect_from_output | logic_error, infinite_loop_risk
-
 general | permission_denied | detect_from_output | permission_denied
 
 java | syntax_error (missing_semicolon) | detect_from_output | syntax_error (missing_semicolon)
 
-java | sql_syntax_error | detect_from_output | sql_syntax_error
-
-python | type_mismatch, logic_error | detect_from_output | type_mismatch, logic_error
-
-python | off_by_one, logic_error | detect_from_output | off_by_one, logic_error
-
 java | race_condition | detect_from_output | race_condition
-
-java | race_condition | detect_from_output | race_condition
-
-java | incorrect_constructor | detect_from_output | incorrect_constructor
-
-java | incorrect_constructor | detect_from_output | incorrect_constructor
-
-java | incorrect_constructor | detect_from_output | incorrect_constructor
-
-java | incorrect_constructor | detect_from_output | incorrect_constructor
 
 java | incorrect_constructor | detect_from_output | incorrect_constructor
 
@@ -371,19 +305,7 @@ java | jdbc_driver_not_loaded | detect_from_output | jdbc_driver_not_loaded
 
 java | missing_driver_registration | detect_from_output | missing_driver_registration
 
-java | environment_service_unreachable | detect_from_output | environment_service_unreachable
-
-general | dependency_unreachable | detect_from_output | dependency_unreachable
-
-java | integration_test_environment_dependency | detect_from_output | integration_test_environment_dependency
-
 java | test_hang | detect_from_output | test_hang
-
-general | port_in_use | detect_from_output | port_in_use
-
-general | service_unreachable | detect_from_output | service_unreachable
-
-java | test_environment_dependency | detect_from_output | test_environment_dependency
 
 java | type_mismatch | detect_from_output | type_mismatch
 

@@ -168,6 +168,22 @@ TEST_CASE("detection: only a failed quality task is quality_gate_failure; build 
     CHECK(ErrorDetection::buildFileFixAllowed("/p/build.gradle", "Build file '/p/build.gradle' line: 12\n* What went wrong"));
     CHECK(ErrorDetection::buildFileFixAllowed("/p/pom.xml", "[ERROR] /p/pom.xml @ line 5, column 3"));
     CHECK(ErrorDetection::buildFileFixAllowed("/p/Dockerfile", "failed to solve: Dockerfile:7"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/package.json", "Error: Cannot find module"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/tsconfig.app.json", "error TS2307"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/src/main/resources/application-dev.yml", "Connection refused"));
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/package.json", "npm error package.json:12"));
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/pom.xml", "no main manifest attribute", "missing_main_manifest"));
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/build.gradle", "NoClassDefFoundError", "class_not_found"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/package.json", "NoClassDefFoundError", "class_not_found"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/pom.xml", "NullPointerException", "null_pointer_exception"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/package.json", "Error: Cannot find module"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/tsconfig.app.json", "error TS2307"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/src/main/resources/application-dev.yml", "Connection refused"));
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/package.json", "npm error package.json:12"));
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/pom.xml", "no main manifest attribute", "missing_main_manifest"));
+    CHECK(ErrorDetection::buildFileFixAllowed("/p/build.gradle", "NoClassDefFoundError", "class_not_found"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/package.json", "NoClassDefFoundError", "class_not_found"));
+    CHECK(!ErrorDetection::buildFileFixAllowed("/p/pom.xml", "NullPointerException", "null_pointer_exception"));
 }
 
 TEST_CASE("detection: Testcontainers tests without Docker are an environment problem, the build still compiled") {

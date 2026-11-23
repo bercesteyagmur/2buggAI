@@ -1023,6 +1023,7 @@ int main(int argc, char** argv) {
                 fix_req.checklist    = checkListRaw;
                 fix_req.explanation_language = explanationLanguage;
                 fix_req.previous_attempts = history;
+                fix_req.guard_build_files = true;  // WebPipeline/StackPipeline do not use the build-file rule
 
                 FixResult fix_res = fixClient.fix_code(fix_req);
                 if (fix_res.abort_code != 0) {
@@ -1032,7 +1033,7 @@ int main(int argc, char** argv) {
                     llmAbort = fix_res.abort_code;
                     break;
                 }
-                if (!fix_res.success) {
+                if (!fix_res.success && !fix_res.build_file_discarded) {
                     fixReport.addAttempt(reportId, attempt, fix_res, "", false, false, {}, {});
                     history.push_back(FixHistory::describeAttempt(attempt, fix_res.file_path, fix_res.explanation.fix,
                         "not applied (" + (fix_res.failure_reason.empty() ? std::string("no usable fix") : fix_res.failure_reason) + ")",
@@ -1046,7 +1047,7 @@ int main(int argc, char** argv) {
 
                 // Build / configuration files only when the error output points at exactly that file;
                 // otherwise the proposal is dropped without using up an attempt.
-                if (!ErrorDetection::buildFileFixAllowed(fix_res.file_path, error_output)) {
+                if (fix_res.build_file_discarded || !ErrorDetection::buildFileFixAllowed(fix_res.file_path, error_output, current)) {
                     std::cout << "  -> Fix für Build-/Konfigurationsdatei " << fs::path(fix_res.file_path).filename().string()
                               << " verworfen: die Fehlermeldung verweist nicht auf diese Datei.\n";
                     history.push_back(FixHistory::describeAttempt(attempt, fix_res.file_path, fix_res.explanation.fix,

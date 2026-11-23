@@ -296,8 +296,11 @@ if command -v javac >/dev/null && command -v jar >/dev/null; then
             sed -i 's/val count: Int = "three"/val count: Int = 3/' "$DIR/proj/src/main/kotlin/demo/Main.kt"
         fi
         cp "$DIR/proj/build.gradle.kts" "$DIR/build.gradle.kts.orig"
-        OUT="$(cd "$DIR" && env -i PATH="$PATH" HOME="$HOME" JVM_DIR_OVERRIDE="$DIR/jvm" OPENAI_API_KEY=$FAKE_OPENAI OPENAI_MODEL=mock-legacy \
-               OPENAI_BASE_URL=$BASE/$2/legacy timeout 300 "$BUGGY" --path "$DIR/proj" --fix "fix all errors" \
+        # 4. Argument "pipeline": Debugger/Reviewer/Verifier statt Einzelmodell
+        local models="OPENAI_API_KEY=$FAKE_OPENAI OPENAI_MODEL=mock-legacy OPENAI_BASE_URL=$BASE/$2/legacy"
+        [ "${4:-}" = pipeline ] && models="$(pipeline_env $2)"
+        OUT="$(cd "$DIR" && env -i PATH="$PATH" HOME="$HOME" JVM_DIR_OVERRIDE="$DIR/jvm" $models \
+               timeout 300 "$BUGGY" --path "$DIR/proj" --fix "fix all errors" \
                --run-timeout 60 --json-out "$DIR/out/report.json" 2>&1 </dev/null)"
         RC=$?
         printf '%s\n' "$OUT" > "$WORK/$1.log"
@@ -329,6 +332,15 @@ sys.exit(0 if r.get('build_status')=='compiled, tests need Docker' else 1)"
     check buildfile "build.gradle.kts unverändert"  cmp -s "$DIR/proj/build.gradle.kts" "$DIR/build.gradle.kts.orig"
     check buildfile "kein Versuch verbraucht: Fix im 1. Versuch" bash -c "grep -q '^Attempt 1/' <<<\"\$0\" && ! grep -q '^Attempt 2/' <<<\"\$0\" && grep -q -- '-> fixed' <<<\"\$0\"" "$OUT"
     check buildfile "Main.kt korrigiert"            grep -qF 'val count: Int = 3' "$DIR/proj/src/main/kotlin/demo/Main.kt"
+
+    # Agent-Pipeline: der verworfene Build-Datei-Fix darf weder Reviewer noch Verifier erreichen
+    quality_case buildfilepipe buildfilepipe 0 pipeline
+    check buildfilepipe "Vorschlag für build.gradle.kts verworfen" has "Fix für Build-/Konfigurationsdatei build.gradle.kts verworfen"
+    check buildfilepipe "build.gradle.kts unverändert" cmp -s "$DIR/proj/build.gradle.kts" "$DIR/build.gradle.kts.orig"
+    check buildfilepipe "Debugger: verworfener Fix + echter Fix = 2 Aufrufe" reqs buildfilepipe "sum(r['role']=='debugger' for r in rows)==2"
+    check buildfilepipe "Reviewer nur für den echten Fix (1 Aufruf)" reqs buildfilepipe "sum(r['role']=='reviewer' for r in rows)==1"
+    check buildfilepipe "Verifier nur für den echten Fix (1 Aufruf)" reqs buildfilepipe "sum(r['role']=='verifier' for r in rows)==1"
+    check buildfilepipe "Main.kt korrigiert"        grep -qF 'val count: Int = 3' "$DIR/proj/src/main/kotlin/demo/Main.kt"
 else
     echo "  skip javac/jar fehlen"
 fi
