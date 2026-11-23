@@ -295,6 +295,19 @@ if command -v javac >/dev/null && command -v jar >/dev/null; then
             sed -i '/^mkdir -p build && echo/a echo "> Task :compileKotlin"; echo "> Task :compileJava"; echo "> Task :test FAILED"; echo "DemoApplicationTests > initializationError FAILED"; echo "    java.lang.IllegalStateException: Could not find a valid Docker environment. Please see logs and check configuration"; echo "        at org.testcontainers.dockerclient.DockerClientProviderStrategy.test(DockerClientProviderStrategy.java:42)"; echo "FAILURE: Build failed with an exception."; echo "* What went wrong:"; echo "Execution failed for task '"'"':test'"'"'."; echo "> There were failing tests."; exit 1' "$DIR/proj/gradlew"
             sed -i 's/val count: Int = "three"/val count: Int = 3/' "$DIR/proj/src/main/kotlin/demo/Main.kt"
         fi
+        if [ "$3" = 3 ] || [ "$3" = 4 ]; then
+            sed -i 's/val count: Int = "three"/val count: Int = 3/' "$DIR/proj/src/main/kotlin/demo/Main.kt"
+        fi
+        JAVA_STUB="$DIR/jvm/java-21-openjdk-test/bin/java"
+        if [ "$3" = 3 ]; then
+            # Programm läuft auf einem zu alten JDK: Meldung der JVM
+            printf '%s\n' '#!/bin/sh' 'echo "Exception in thread \"main\" java.lang.UnsupportedClassVersionError: demo/MainKt has been compiled by a more recent version of the Java Runtime (class file version 65.0), this version of the Java Runtime only recognizes class file versions up to 61.0"' 'exit 1' > "$JAVA_STUB"
+        fi
+        if [ "$3" = 4 ]; then
+            # vor dem Fix ein gewöhnlicher Absturz, nach dem Fix (Marker "patched" in Main.kt) meldet er eine nicht erreichbare Datenbank
+            printf '%s\n' '#!/bin/sh' "if grep -q patched '$DIR/proj/src/main/kotlin/demo/Main.kt'; then echo 'Exception in thread \"main\" java.lang.IllegalStateException: Connection refused'; else echo 'Exception in thread \"main\" java.lang.IllegalStateException: boom'; fi" 'exit 1' > "$JAVA_STUB"
+        fi
+        cp "$DIR/proj/src/main/kotlin/demo/Main.kt" "$DIR/Main.kt.orig"
         cp "$DIR/proj/build.gradle.kts" "$DIR/build.gradle.kts.orig"
         # 4. Argument "pipeline": Debugger/Reviewer/Verifier statt Einzelmodell
         local models="OPENAI_API_KEY=$FAKE_OPENAI OPENAI_MODEL=mock-legacy OPENAI_BASE_URL=$BASE/$2/legacy"
@@ -332,6 +345,24 @@ sys.exit(0 if r.get('build_status')=='compiled, tests need Docker' else 1)"
     check buildfile "build.gradle.kts unverändert"  cmp -s "$DIR/proj/build.gradle.kts" "$DIR/build.gradle.kts.orig"
     check buildfile "kein Versuch verbraucht: Fix im 1. Versuch" bash -c "grep -q '^Attempt 1/' <<<\"\$0\" && ! grep -q '^Attempt 2/' <<<\"\$0\" && grep -q -- '-> fixed' <<<\"\$0\"" "$OUT"
     check buildfile "Main.kt korrigiert"            grep -qF 'val count: Int = 3' "$DIR/proj/src/main/kotlin/demo/Main.kt"
+
+    # Projekt-JDK beim Start: UnsupportedClassVersionError ist ein Umgebungsproblem, kein Fix-Versuch, kein Modellaufruf
+    quality_case jdkrun jdkrun 3
+    check jdkrun "env_jdk_incompatible erkannt"     has "[UMGEBUNGSPROBLEM] env_jdk_incompatible"
+    check jdkrun "Programm lief mit dem Projekt-JDK" has "UnsupportedClassVersionError"
+    check jdkrun "kein Fix-Versuch"                 bash -c "! grep -q '^Attempt ' <<<\"\$0\"" "$OUT"
+    check jdkrun "0 Debugger-Aufrufe"               reqs jdkrun "not any(r['role']=='debugger' for r in rows)"
+    check jdkrun "Quellcode unverändert"            cmp -s "$DIR/proj/src/main/kotlin/demo/Main.kt" "$DIR/Main.kt.orig"
+
+    # Nach einem Fix wird der Fehler zum Umgebungsfehler: zurücksetzen, abbrechen, nichts mehr fragen
+    quality_case envafter envafter 4 pipeline
+    check envafter "genau 1 Debugger-Aufruf"        reqs envafter "sum(r['role']=='debugger' for r in rows)==1"
+    check envafter "Reviewer/Verifier nur für diesen Fix" reqs envafter "sum(r['role']=='reviewer' for r in rows)==1 and sum(r['role']=='verifier' for r in rows)==1"
+    check envafter "Umgebung als Ursache gemeldet"  has "env_service_unreachable"
+    check envafter "Abschlusstext nennt die Umgebung" has "Die Umgebung ist die Ursache"
+    check envafter "nicht 'could not be fixed'"      hasnt "error(s) could not be fixed"
+    check envafter "kein Attempt 2"                 hasnt "Attempt 2/"
+    check envafter "Änderung zurückgesetzt"         cmp -s "$DIR/proj/src/main/kotlin/demo/Main.kt" "$DIR/Main.kt.orig"
 
     # Agent-Pipeline: der verworfene Build-Datei-Fix darf weder Reviewer noch Verifier erreichen
     quality_case buildfilepipe buildfilepipe 0 pipeline

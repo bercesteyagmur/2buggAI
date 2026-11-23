@@ -68,8 +68,8 @@ general | env_command_not_found | environment | command not found
 general | env_jdk_missing | environment | env_jdk_missing:
 # Only together with "docker" in the output (ErrorDetection): Testcontainers tests without a Docker daemon; the code compiles
 general | env_tests_need_docker | environment | DockerClientProviderStrategy, Could not find a valid Docker environment, initializationError
-# Only with Gradle/Groovy/ClassReader in the output (ErrorDetection): the build tool runs on a JDK that is too new/old
-general | env_jdk_incompatible | environment | Unsupported class file major version, Unsupported Java, invalid source release
+# Only with Gradle/Groovy/ClassReader in the output, or for UnsupportedClassVersionError (ErrorDetection): build tool or program runs on a JDK that does not fit
+general | env_jdk_incompatible | environment | Unsupported class file major version, Unsupported Java, invalid source release, UnsupportedClassVersionError, has been compiled by a more recent version of the Java Runtime
 
 # ---------------- Kotlin ----------------
 # Kotlin runs in the Java flow (language "java"); these entries apply to it as well.

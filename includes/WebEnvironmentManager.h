@@ -21,6 +21,12 @@ public:
     static bool commandExists(const std::string& command);
     static bool aptInstall(const std::vector<std::string>& packages);
 
+    // The one place that runs sudo: `sudo -n <args>`; if that fails and stdin is a terminal, `sudo <args>` (sudo asks
+    // for the password itself, it is never read or stored here). Without a terminal the command is printed as an
+    // environment problem (hint=true) and false is returned. display: text shown instead of args (no secrets in logs).
+    // quiet: command output goes to /dev/null.
+    static bool sudoRun(const std::string& args, const std::string& display = "", bool hint = true, bool quiet = false);
+
     // JDK für Maven/Gradle-Builds (auch vom Fix-Loop genutzt): Verzeichnis zur Version suchen bzw. per apt installieren
     static std::string normalizeJdkVersion(std::string version);
     static std::string jdkHome(const std::string& version);

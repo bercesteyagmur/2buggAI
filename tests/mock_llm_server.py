@@ -215,6 +215,8 @@ def answer(scenario, role, n, user_prompt):
             return 200, chat_response(report_fix(user_prompt))
         if scenario == "history":
             return 200, chat_response(history_fix(user_prompt, n))
+        if scenario == "envafter":   # der Fix selbst ist harmlos; danach meldet das Programm einen Umgebungsfehler
+            return 200, chat_response(replace_fix(user_prompt, "Main.kt", "val count: Int = 3", "val count: Int = 3 // patched"))
         if scenario.startswith("buildfile"):   # buildfile (Einzelmodell), buildfilepipe (Agent-Pipeline)
             return 200, chat_response(buildfile_fix(user_prompt, n))
         if scenario in DETECT_FIXES:

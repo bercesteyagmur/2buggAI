@@ -34,8 +34,11 @@ std::vector<std::string> environmentProblems(const std::vector<ErrorCategory>& c
         if (c.detection_type != "environment") continue;
         if (!c.language.empty() && c.language != "general" && c.language != language) continue;
         // "invalid source release" etc. only count as JDK mismatch when the build tool itself crashed
+        // A program started on a JDK older than the one it was built with names itself (UnsupportedClassVersionError).
         if (c.name == "env_jdk_incompatible" && text.find("gradle") == std::string::npos
-            && text.find("groovy") == std::string::npos && text.find("classreader") == std::string::npos) continue;
+            && text.find("groovy") == std::string::npos && text.find("classreader") == std::string::npos
+            && text.find("unsupportedclassversionerror") == std::string::npos
+            && text.find("compiled by a more recent version of the java runtime") == std::string::npos) continue;
         // "initializationError" alone is an ordinary test error: only together with Docker (Testcontainers)
         if (c.name == "env_tests_need_docker" && text.find("docker") == std::string::npos) continue;
         for (const auto& k : c.keywords) {
@@ -215,7 +218,7 @@ std::string environmentHint(const std::string& name, const std::string& output) 
         {"env_jdk_missing",
          "Das vom Projekt verlangte JDK fehlt und ließ sich nicht installieren: JDK per apt (sudo) installieren oder nach ~/.cache/buggai/jdk-<Version> entpacken."},
         {"env_jdk_incompatible",
-         "Das Build-Tool läuft mit einem nicht passenden JDK: JAVA_HOME auf ein vom Projekt unterstütztes JDK setzen."},
+         "Build-Tool oder Programm läuft mit einem nicht passenden JDK (Klassen sind mit einem neueren JDK gebaut als das, das sie ausführt): die vom Projekt verlangte JDK-Version bzw. JAVA_HOME prüfen."},
         {"env_command_not_found",
          "Ein benötigtes Programm ist nicht installiert oder nicht im PATH."},
     };

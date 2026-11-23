@@ -95,7 +95,7 @@ std::string WebEnvironmentManager::normalizeJdkVersion(std::string v) {
 }
 
 // JDK-Verzeichnis zur Version (JVM_DIR_OVERRIDE ersetzt /usr/lib/jvm, für Tests). Reihenfolge: suchen,
-// apt (sudo -n; scheitert das und stdin ist ein Terminal, fragt sudo selbst nach dem Passwort),
+// apt (sudoRun: sudo -n, mit Terminal interaktiv),
 // Temurin ohne root nach ~/.cache/buggai/jdk-N. "" = kein JDK verfügbar (nie auf das System-Java ausweichen).
 std::string WebEnvironmentManager::jdkHome(const std::string& version) {
     static std::map<std::string, std::string> known;   // kein zweiter Install-/Download-Versuch je Version
@@ -116,10 +116,7 @@ std::string WebEnvironmentManager::jdkHome(const std::string& version) {
     if (home.empty()) {
         const std::string pkg = "openjdk-" + version + "-jdk-headless";
         std::cout << "Installing: " << pkg << "\n";
-        if (system(("sudo -n apt-get update -qq && sudo -n apt-get install -y " + pkg).c_str()) != 0 && isatty(STDIN_FILENO)) {
-            std::cout << "sudo -n failed, retrying with sudo password prompt\n";
-            if (system(("sudo apt-get update -qq && sudo apt-get install -y " + pkg).c_str()) != 0) {}  // Ergebnis zählt erst beim erneuten Suchen
-        }
+        sudoRun("sh -c " + ShellQuote::quote("apt-get update -qq && apt-get install -y " + pkg), "", false);  // Ergebnis zählt erst beim erneuten Suchen
         home = locate();
     }
     if (home.empty() && !cache.empty()) {
@@ -136,13 +133,26 @@ std::string WebEnvironmentManager::jdkHome(const std::string& version) {
 
 // Text mit dem Schlüsselwort des Checklisten-Eintrags env_jdk_missing (Umgebungsproblem, kein Fix-Versuch)
 std::string WebEnvironmentManager::jdkMissing(const std::string& version) {
-    return "env_jdk_missing: JDK " + version + " nicht verfügbar (apt install openjdk-" + version + "-jdk-headless und Download nach ~/.cache/buggai/jdk-"
+    return "env_jdk_missing: JDK " + version + " nicht verfügbar (sudo apt install openjdk-" + version + "-jdk-headless und Download nach ~/.cache/buggai/jdk-"
            + version + " fehlgeschlagen). Kein Build mit dem System-Java.\n";
 }
 
 std::string WebEnvironmentManager::javaEnvFor(const std::string& home) {
     if (home.empty()) return "";   // JDK nicht auffindbar/installierbar: der Build meldet das selbst
     return "export JAVA_HOME=" + ShellQuote::quote(home) + " PATH=" + ShellQuote::quote(home + "/bin") + ":\"$PATH\" && ";
+}
+
+bool WebEnvironmentManager::sudoRun(const std::string& args, const std::string& display, bool hint, bool quiet) {
+    const std::string tail = quiet ? " > /dev/null 2>&1" : "";
+    if (system(("sudo -n " + args + tail).c_str()) == 0) return true;
+    if (isatty(STDIN_FILENO)) {
+        std::cout << "sudo -n failed, retrying with sudo password prompt\n";
+        if (system(("sudo " + args + tail).c_str()) == 0) return true;
+    } else if (hint) {
+        std::cout << "[UMGEBUNGSPROBLEM] Ohne Passwort und ohne Terminal nicht möglich. Bitte ausführen: sudo "
+                  << (display.empty() ? args : display) << "\n";
+    }
+    return false;
 }
 
 bool WebEnvironmentManager::aptInstall(const std::vector<std::string>& packages) {
@@ -152,8 +162,8 @@ bool WebEnvironmentManager::aptInstall(const std::vector<std::string>& packages)
     for (const auto& p : packages) list += " " + p;
 
     std::cout << "Installing:" << list << "\n";
-    std::string cmd = "sudo -n apt-get update -qq && sudo -n apt-get install -y" + list;
-    return system(cmd.c_str()) == 0;
+    return sudoRun("sh -c " + ShellQuote::quote("apt-get update -qq && apt-get install -y" + list),
+                   "apt-get update -qq && apt-get install -y" + list);
 }
 
 SetupStep WebEnvironmentManager::runStep(const std::string& name,
@@ -282,18 +292,20 @@ bool WebEnvironmentManager::ensureNode(const std::string& projectPath) {
     std::cout << "Installing Node.js " << required << " from NodeSource...\n";
     if (!commandExists("curl")) aptInstall({"curl"});
 
-    std::string cmd = "curl -fsSL https://deb.nodesource.com/setup_" + std::to_string(required)
-                    + ".x | sudo -n -E bash - && sudo -n apt-get install -y nodejs";
-    return system(cmd.c_str()) == 0;
+    // mktemp: root runs this file, so no predictable path in /tmp
+    const std::string script = trim(readCommandOutput("mktemp /tmp/buggai_nodesource.XXXXXX"));
+    if (script.empty()) return false;
+    if (system(("curl -fsSL https://deb.nodesource.com/setup_" + std::to_string(required) + ".x -o " + ShellQuote::quote(script)).c_str()) != 0) return false;
+    return sudoRun("-E bash " + ShellQuote::quote(script)) && aptInstall({"nodejs"});
 }
 
 bool WebEnvironmentManager::ensurePackageManager(const std::string& pm) {
     if (pm == "npm" || commandExists(pm)) return true;
 
-    if (system("sudo -n corepack enable > /dev/null 2>&1") == 0 && commandExists(pm)) {
+    if (sudoRun("corepack enable", "", false, true) && commandExists(pm)) {
         return true;
     }
-    return system(("sudo -n npm install -g " + pm).c_str()) == 0;
+    return sudoRun("npm install -g " + ShellQuote::quote(pm));
 }
 
 std::string WebEnvironmentManager::detectPackageManager(const std::string& projectPath) {
@@ -385,7 +397,7 @@ bool WebEnvironmentManager::setupDatabase(const std::string& projectPath, const 
         if (!commandExists("mariadb") && !commandExists("mysql")) {
             if (!aptInstall({"mariadb-server"})) return false;
         }
-        if (system("sudo -n service mariadb start > /dev/null 2>&1 || sudo -n service mysql start > /dev/null 2>&1") != 0) {}  // Ergebnis bewusst ignoriert
+        if (!sudoRun("service mariadb start", "", false, true)) sudoRun("service mysql start", "", false, true);  // Ergebnis bewusst ignoriert
 
         std::string sql =
             "CREATE DATABASE IF NOT EXISTS `" + db + "`;"
@@ -397,7 +409,7 @@ bool WebEnvironmentManager::setupDatabase(const std::string& projectPath, const 
             "GRANT ALL PRIVILEGES ON `" + db + "`.* TO '" + user + "'@'127.0.0.1';"
             "FLUSH PRIVILEGES;";
         std::cout << "MySQL/MariaDB database '" << db << "' for user '" << user << "'\n";
-        return system(("sudo -n mysql -e " + ShellQuote::quote(sql)).c_str()) == 0;
+        return sudoRun("mysql -e " + ShellQuote::quote(sql), "mysql -e '<SQL: Datenbank, Benutzer, Passwort>'");
     }
 
     if (dbConnection == "pgsql") {
@@ -406,7 +418,7 @@ bool WebEnvironmentManager::setupDatabase(const std::string& projectPath, const 
         if (!commandExists("psql")) {
             if (!aptInstall({"postgresql"})) return false;
         }
-        if (system("sudo -n service postgresql start > /dev/null 2>&1") != 0) {}  // Ergebnis bewusst ignoriert
+        sudoRun("service postgresql start", "", false, true);  // Ergebnis bewusst ignoriert
 
         std::string role =
             "DO $$ BEGIN "
@@ -414,10 +426,9 @@ bool WebEnvironmentManager::setupDatabase(const std::string& projectPath, const 
             "CREATE ROLE \"" + user + "\" LOGIN; END IF; END $$;"
             "ALTER ROLE \"" + user + "\" WITH LOGIN CREATEDB PASSWORD '" + password + "';";
         std::cout << "PostgreSQL database '" << db << "' for user '" << user << "'\n";
-        if (system(("sudo -n -u postgres psql -q -c " + ShellQuote::quote(role)).c_str()) != 0) return false;
+        if (!sudoRun("-u postgres psql -q -c " + ShellQuote::quote(role), "-u postgres psql -q -c '<SQL: Rolle, Passwort>'")) return false;
 
-        if (system(("sudo -n -u postgres createdb -O " + ShellQuote::quote(user) + " " + ShellQuote::quote(db)
-                + " > /dev/null 2>&1").c_str()) != 0) {}  // Ergebnis bewusst ignoriert
+        sudoRun("-u postgres createdb -O " + ShellQuote::quote(user) + " " + ShellQuote::quote(db), "", false, true);  // Ergebnis bewusst ignoriert
         return true;
     }
 

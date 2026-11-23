@@ -360,7 +360,7 @@ std::string Compiler::compileJava(const std::vector<std::string>& sources) {
     std::string outDir = "/tmp/buggy_java_classes_" + std::to_string(getpid());
     fs::create_directories(outDir);
 
-    std::string cmd = "javac -g -d " + ShellQuote::quote(outDir);
+    std::string cmd = javaCommandPrefix() + "javac -g -d " + ShellQuote::quote(outDir);
 
     for (const auto& src : sources) {
         std::string ext = fs::path(src).extension().string();
@@ -432,7 +432,7 @@ std::string Compiler::compileJava(const std::vector<std::string>& sources) {
     std::ofstream script(runScript);
 
     script << "#!/bin/sh\n";
-    script << "java -cp " << ShellQuote::quote(outDir) << " " << mainClass << " \"$@\"\n";
+    script << WebEnvironmentManager::javaEnvFor(javaHome_) << "java -cp " << ShellQuote::quote(outDir) << " " << mainClass << " \"$@\"\n";
     script.close();
 
     fs::permissions(runScript,fs::perms::owner_exec | fs::perms::owner_read | fs::perms::owner_write,fs::perm_options::add);
@@ -450,7 +450,20 @@ static std::string findJar(const std::string& dir) {
 // Ergebnis eines schon gelaufenen Builds (Komponenten-Setup) übernehmen statt neu zu bauen
 std::string Compiler::useBuildResult(const std::string& output, bool ok, const std::string& projectPath, bool maven) {
     lastCompileOutput = output;
+    // the component setup built with the project JDK: run with it as well (jdkHome is cached, no second install)
+    std::string version = detectRequiredJavaVersion(projectPath);
+    if (!maven) {
+        const bool hasWrapper = std::filesystem::exists(projectPath + "/gradlew")
+                             && std::filesystem::exists(projectPath + "/gradle/wrapper/gradle-wrapper.jar");
+        if (!hasWrapper || version.empty()) version = getCompatibleJavaVersion(detectGradleVersion(projectPath));
+    }
+    javaHome_ = WebEnvironmentManager::jdkHome(WebEnvironmentManager::normalizeJdkVersion(version));
     return ok ? findJar(projectPath + (maven ? "/target" : "/build/libs")) : "";
+}
+
+std::string Compiler::javaCommandPrefix() const {
+    if (javaHome_.empty()) return "";
+    return "env JAVA_HOME=" + ShellQuote::quote(javaHome_) + " PATH=" + ShellQuote::quote(javaHome_ + "/bin") + ":\"$PATH\" ";
 }
 
 void Compiler::excludeQualityTasks(const std::vector<std::string>& tasks) {
@@ -472,6 +485,7 @@ std::string Compiler::compileMaven(const std::string& projectPath) {
         return "";
     }
     const std::string javaEnv = WebEnvironmentManager::javaEnvFor(javaHome);
+    javaHome_ = javaHome;
 
     std::string mvn = "mvn";
     if (std::filesystem::exists(projectPath + "/mvnw")) {
@@ -544,6 +558,7 @@ std::string Compiler::compileGradle(const std::string& projectPath) {
         return "";
     }
     const std::string javaEnv = WebEnvironmentManager::javaEnvFor(javaHome);
+    javaHome_ = javaHome;
     std::string excludes;
     for (const auto& t : excludedQualityTasks) excludes += " -x " + ShellQuote::quote(t);
     // a daemon started with another JDK must not be reused

@@ -511,7 +511,7 @@ int main(int argc, char** argv) {
             std::cout << "╚════════════════════════════════════════╝\n\n";
 
             if (detectedLanguage == "java") {
-                gdbRes = run_jdb(program);
+                gdbRes = run_jdb(compiler.javaCommandPrefix() + ShellQuote::quote(program));
             }
             else if (detectedLanguage == "python") {
                 gdbRes = run_pdb(program);
@@ -568,7 +568,7 @@ int main(int argc, char** argv) {
   done
   exit 1
 })SH";
-            c += isJar ? "bash -c " + ShellQuote::quote(kStopWhenStarted) + " " + ShellQuote::quote(program)
+            c += isJar ? compiler.javaCommandPrefix() + "bash -c " + ShellQuote::quote(kStopWhenStarted) + " " + ShellQuote::quote(program)
                        : ShellQuote::quote(program);
             for (const auto& arg : passArgs) c += " " + ShellQuote::quote(arg);
             return c;
@@ -880,7 +880,7 @@ int main(int argc, char** argv) {
             } else {
                 canRunProgram = true;
                 if (parser.isGdbUsed()) {
-                    if (detectedLanguage == "java")        gdbRes = run_jdb(program);
+                    if (detectedLanguage == "java")        gdbRes = run_jdb(compiler.javaCommandPrefix() + ShellQuote::quote(program));
                     else if (detectedLanguage == "python") gdbRes = run_pdb(program);
                     else                                   gdbRes = run_gdb(program, passArgs);
                     gdbPtr = &gdbRes;
@@ -905,13 +905,16 @@ int main(int argc, char** argv) {
             return detection.errors;
         };
 
+        bool envAbort = false;                   // a fix made the environment the cause: stop, no more model calls
+        std::vector<std::string> envSkipped;     // errors not fixed because of the environment (not code bugs)
+        std::set<std::string> envNames;          // the environment problems behind them
         std::vector<std::string> giveUp;  // errors abandoned after MAX_ITER
         auto isGivenUp = [&](const std::string& e) {
             return std::find(giveUp.begin(), giveUp.end(), e) != giveUp.end();
         };
 
         int round = 0;
-        while (round < MAX_ROUNDS && !llmAbort) {
+        while (round < MAX_ROUNDS && !llmAbort && !envAbort) {
             // pick the easiest error we have not given up on
             std::string current;
             for (const auto& e : detectedErrors)
@@ -931,6 +934,8 @@ int main(int argc, char** argv) {
                         + " Kein Code-Fix-Versuch.",
                     "Environment problem (" + envList + "): not a code bug, no fix attempt."));
                 giveUp.push_back(current);
+                envSkipped.push_back(current);
+                envNames.insert(detection.environment.begin(), detection.environment.end());
                 continue;
             }
 
@@ -997,6 +1002,7 @@ int main(int argc, char** argv) {
             round++;
             bool fixed = false;
             const int reportId = fixReport.beginError(current);
+            std::vector<std::string> envNow_;  // environment problems that stopped this error
             std::vector<std::string> history;  // failed attempts for this error, sent with the next request
             int discarded = 0;                 // proposals for build files that were dropped (no attempt used)
 
@@ -1113,8 +1119,21 @@ int main(int argc, char** argv) {
                 const bool brokeBuild = (!buildFailedBefore && lastBuildFailed)
                     || (detectedLanguage == "python" && pythonSyntaxError(outputAfter) && !pythonSyntaxError(outputBefore));
 
+                // The environment is the cause now (service down, JDK does not fit, ...): the change cannot have
+                // fixed it and more attempts would only burn tokens. Revert and stop.
+                const bool envNow = !gone && detection.environmentCaused.count(current) > 0 && !detection.environment.empty();
+
                 std::string revertDe, revertEn, historyOutcome, stillPresentReason;
-                if (brokeBuild) {
+                if (envNow) {
+                    std::string envList;
+                    for (const auto& env : detection.environment) envList += (envList.empty() ? "" : ", ") + env;
+                    const std::string hint = ErrorDetection::environmentHint(detection.environment.front(), error_output);
+                    revertDe = "Nach dem Fix ist ein Umgebungsproblem die Ursache (" + envList + "): " + hint + " Kein weiterer Fix-Versuch";
+                    revertEn = "After the fix the environment is the cause (" + envList + "): not a code bug, no further fix attempt";
+                    historyOutcome = "the environment is the cause (" + envList + ")";
+                    envAbort = true;
+                    envNow_ = detection.environment;
+                } else if (brokeBuild) {
                     const std::string cats = newCategories();
                     revertDe = "Fix hat den Build gebrochen (" + cats + ")";
                     revertEn = "The fix broke the build (" + cats + ")";
@@ -1185,6 +1204,7 @@ int main(int argc, char** argv) {
                         {"error_output", error_output}
                     }, parser.getJsonOutFile(), pdfName);
                 }
+                if (envAbort) break;
                 if (gone) {
                     std::cout << "  -> fixed. Remaining errors: " << detectedErrors.size() << "\n";
                     fixed = true;
@@ -1195,6 +1215,12 @@ int main(int argc, char** argv) {
 
             fixReport.finishError(reportId, fixed);
             if (llmAbort) break;
+            if (envAbort) {
+                envSkipped.push_back(current);
+                envNames.insert(envNow_.begin(), envNow_.end());
+                giveUp.push_back(current);
+                break;
+            }
             if (!fixed) {
                 std::cerr << "Could not fix error: " << current << "\n";
                 giveUp.push_back(current);  // prevent infinite retries on same error
@@ -1203,8 +1229,17 @@ int main(int argc, char** argv) {
 
         if (detectedErrors.empty())
             std::cout << "\nAll errors fixed - project builds cleanly.\n";
-        else
-            std::cout << "\nFinished. " << giveUp.size() << " error(s) could not be fixed.\n";
+        else {
+            const size_t codeUnfixed = giveUp.size() - envSkipped.size();
+            if (!envSkipped.empty()) {
+                std::string envList;
+                for (const auto& env : envNames) envList += (envList.empty() ? "" : ", ") + env;
+                std::cout << "\nFinished. Die Umgebung ist die Ursache (" << envList << "), kein Code-Fehler: "
+                          << envSkipped.size() << " Fehler nicht behoben, Umgebung prüfen und erneut ausführen.\n";
+            }
+            if (codeUnfixed > 0 || envSkipped.empty())
+                std::cout << "\nFinished. " << codeUnfixed << " error(s) could not be fixed.\n";
+        }
     }
 
         // The report and the final analysis describe the state AFTER the fixes: the source code

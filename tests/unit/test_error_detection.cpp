@@ -229,3 +229,17 @@ TEST_CASE("checklist: categories learned from the analysis only get safe keyword
     CHECK(text.str().find("general | race condition | ai_presume | -") != std::string::npos);
     CHECK(loaded.size() == 3);
 }
+
+TEST_CASE("detection: UnsupportedClassVersionError is env_jdk_incompatible even without Gradle in the output") {
+    const std::string run = "Exception in thread \"main\" java.lang.UnsupportedClassVersionError: demo/Main has been compiled by a "
+        "more recent version of the Java Runtime (class file version 65.0), this version of the Java Runtime only recognizes "
+        "class file versions up to 61.0\n";
+    const auto checklist = ChecklistReader().load();
+    CHECK(contains(ErrorDetection::environmentProblems(checklist, run, "java"), "env_jdk_incompatible"));
+    CHECK(contains(ErrorDetection::environmentProblems(checklist, "java.lang.UnsupportedClassVersionError: x", "java"), "env_jdk_incompatible"));
+    // "invalid source release" alone (no build tool crashed) stays an ordinary compiler message
+    CHECK(!contains(ErrorDetection::environmentProblems(checklist, "error: invalid source release: 21", "java"), "env_jdk_incompatible"));
+    const auto r = ErrorDetection::detect(checklist, "java", "", false, run, true);
+    CHECK(r.environmentCaused.count("uncaught_exception_main") == 1);
+    CHECK(!ErrorDetection::environmentHint("env_jdk_incompatible").empty());
+}
