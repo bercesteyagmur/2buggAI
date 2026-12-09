@@ -90,6 +90,9 @@ void ArgumentParser::parse(int argc, char* argv[]){
                     start = comma + 1;
                 }
             }
+            else if (arg == "--detect-components") {
+                detectComponents = true;
+            }
             else if (arg == "--stack") {
                 if (i + 1 >= argc) throw std::invalid_argument("Expected auto, fullstack or legacy after " + arg);
                 stackMode = argv[++i];
@@ -152,7 +155,7 @@ void ArgumentParser::parse(int argc, char* argv[]){
             throw std::invalid_argument("The specified path does not exist: " + targetPath);
         }
 
-        if (fixDescription.empty()) {
+        if (fixDescription.empty() && !detectComponents) {
             throw std::invalid_argument("Fix description is required.");
         }
     }
@@ -181,6 +184,7 @@ void ArgumentParser::parse(int argc, char* argv[]){
     bool ArgumentParser::isValgrindUsed() const { return useValgrind; }
     bool ArgumentParser::isRuntimeUsed() const { return runtimeChecks; }
     bool ArgumentParser::isAutoInstallUsed() const { return autoInstall; }
+    bool ArgumentParser::isDetectComponents() const { return detectComponents; }
     std::string ArgumentParser::getStackMode() const { return stackMode; }
     bool ArgumentParser::isPdfDisabled() const { return noPdf; }
     bool ArgumentParser::isPdfCombinedDisabled() const { return noPdfCombined; }
@@ -243,6 +247,7 @@ void ArgumentParser::parse(int argc, char* argv[]){
         std::cout << "  --pdf-per-iteration Zusätzlich eine PDF nach jeder Fix-Iteration\n";
         std::cout << "  --pdf-dir <dir>     PDFs in diesen Ordner statt neben die JSON-Datei\n";
         std::cout << "  --run-timeout <s>   Zeitlimit für den Programmlauf in Sekunden (Standard 120,\n";
+        std::cout << "  --detect-components Nur Komponenten (DB/Backend/Frontend) erkennen und beenden\n";
         std::cout << "                      0 = kein Limit). Server laufen bis zum Limit weiter\n";
         std::cout << "  --                  Argumente nach -- werden an das Programm übergeben\n";
         std::cout << "  -h, --help          Zeige diese Hilfe\n\n";

@@ -18,6 +18,7 @@ class ArgumentParser {
         bool runtimeChecks{false};
         RunLimits limits;                // --setup-timeout, --check-budget, --max-files, ...
         bool autoInstall{false};         // --auto-install: setup may install missing tools (apt, NodeSource)
+        bool detectComponents{false};
         std::string stackMode{"auto"};   // auto | fullstack | legacy
         bool noPdf{false};               // --no-pdf
         bool noPdfCombined{false};       // --no-pdf-combined
@@ -44,6 +45,7 @@ class ArgumentParser {
     const RunLimits& getLimits() const { return limits; }
     bool isValgrindUsed() const;
     bool isRuntimeUsed() const;
+    bool isDetectComponents() const;
     std::string getStackMode() const;
     bool isPdfDisabled() const;
     bool isPdfCombinedDisabled() const;

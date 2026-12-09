@@ -424,7 +424,8 @@ json FixReportBuilder::recordToJson(const FixRecord& r) {
         json review = {{"ran", a.review.ran}, {"approved", a.review.approved}, {"verdict", a.review.verdict},
                        {"comment", a.review.comment}, {"findings", a.review.findings}, {"revised", a.review.revised}};
         json verification = {{"ran", a.verification.ran}, {"confirmed", a.verification.confirmed},
-                             {"reason", a.verification.reason}, {"remaining_issues", a.verification.remaining_issues}};
+                             {"reason", a.verification.reason}, {"remaining_issues", a.verification.remaining_issues},
+                             {"skipped", a.verification.skipped}, {"note", a.verification.note}};
         attempts.push_back({
             {"number", a.number}, {"file", a.file}, {"applied", a.applied}, {"error_gone", a.errorGone},
             {"outcome", a.outcome}, {"reason", a.reason}, {"explanation", explanationJson(a.explanation)},

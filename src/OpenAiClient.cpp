@@ -1,5 +1,6 @@
 #include "OpenAiClient.h"
 #include "Utf8.h"
+#include "ErrorDetection.h"
 #include "UnifiedDiff.h"
 #include <algorithm>
 #include <cctype>
@@ -46,8 +47,11 @@ const char* const FIX_INSTRUCTIONS =
     "Fix the root cause in the file where it belongs: when the error comes from the build or packaging "
     "configuration (for example a JAR without Main-Class, or a dependency such as a JDBC driver that is "
     "declared but missing from the runtime classpath / not packaged into the executable JAR), change the "
-    "build file (pom.xml, build.gradle, package.json, ...) if it is one of the provided files, instead of "
-    "working around it in source code. "
+    "build file (pom.xml, build.gradle) if it is one of the provided files, instead of working around it in "
+    "source code. Otherwise change build and configuration files (pom.xml, build.gradle, settings.gradle, "
+    "gradle.properties, package.json, package-lock.json, tsconfig*.json, angular.json, vite/webpack config, "
+    "application*.properties/yml, Dockerfile, docker-compose*) ONLY when the error message names exactly that "
+    "file with a line number; a proposal for any other build or configuration file is discarded. "
     "new_errors should only contain errors that are listed in the checklist. "
     "affected_lines are the line numbers of the faulty lines in the ORIGINAL file (before your fix). "
     "Respond in English.";
@@ -114,13 +118,14 @@ std::string category_hint(const FixRequest& req) {
 
     if (req.error_name == "missing_main_manifest") {
         return "Hint: the program is started with `java -jar` on the JAR built from " + buildFile +
-               ". Set the Main-Class in " + buildFile + " (the class with `public static void main`; "
+               ". Build files are normally only changed when the error message names them with a line; this error is the exception: the fix is in " + buildFile + ". Set the Main-Class in " + buildFile + " (the class with `public static void main`; "
                "without a package declaration the name is just the class name).\n\n";
     }
     if (req.error_name == "class_not_found" || req.error_name == "jdbc_driver_missing") {
         return "Hint: the program is started with `java -jar` on the JAR built from " + buildFile +
                ". If the missing class or JDBC driver belongs to a dependency that is declared in " + buildFile +
-               ", it is on the build classpath but NOT inside the JAR. Then the fix belongs in " + buildFile + ": " +
+               ", it is on the build classpath but NOT inside the JAR. Build files are normally only changed when the error "
+               "message names them with a line; this error is the exception. Then the fix belongs in " + buildFile + ": " +
                (maven ? "add the maven-shade-plugin (goal shade, phase package) with a ManifestResourceTransformer "
                         "that sets the mainClass and a ServicesResourceTransformer, so the dependencies and the "
                         "JDBC driver registration are packaged into the JAR."
@@ -136,7 +141,7 @@ std::string previous_attempts_block(const FixRequest& req) {
     std::string s =
         "Previous attempts for this error that did NOT solve it. Applied attempts are still in the "
         "source code below unless the result says they were reverted. Do not repeat them: find the real "
-        "root cause, it may be in a different file (for example the build file).\n";
+        "root cause, it may be in a different file (a build file only if the error message names it with a line).\n";
     for (const auto& a : req.previous_attempts) s += a;
     return s + "\n";
 }
@@ -329,6 +334,7 @@ bool parse_fix(const std::string& text, const std::vector<RequestFile>& files,
     if (!target) {
         std::cout << "  " << tag << " Verworfen: Pfad '" << out.file_path
                   << "' war nicht Teil des Requests\n";
+        out.retry_pointless = true;
         return false;
     }
     out.file_path = target->path;
@@ -507,6 +513,11 @@ OpenAIResult OpenAIClient::debug_report(const std::string& report_json) const {
     const std::string instructions =
         "You are a Senior Debugger. Analyze the JSON (debugger output, runtime errors, "
         "Valgrind output if available, detected errors). "
+        "Report only bugs that the log or the compiler output prove (file, line or message in the JSON). "
+        "Never report suspected bugs from reading the source code. "
+        "If the JSON has an analysis_scope, restrict the answer to that statement: Summary and Severity only, no Bugs section.\n"
+        "The JSON field fix_attempts is the number of fix attempts in this run. If it is 0, nothing was fixed or changed: "
+        "do not mention a fix_report, fixes or errors that were fixed earlier.\n"
         "Structure your response in Markdown with the following sections:\n\n"
         "## Summary\n"
         "A brief summary of the main issue (max 2 sentences).\n\n"
@@ -584,6 +595,28 @@ FixResult failed_fix(const std::string& reason) {
     return failed_fix(FixResult{}, reason);
 }
 
+// Build / configuration file the error message does not point at: the proposal is dropped (fix loop: no attempt used).
+bool build_file_rejected(const FixRequest& req, FixResult& fix) {
+    if (!req.guard_build_files || ErrorDetection::buildFileFixAllowed(fix.file_path, req.error_output, req.error_name)) return false;
+    fix.build_file_discarded = true;
+    return true;
+}
+
+// A model call that failed for good ends the whole fix loop: HTTP 401/403/404 (wrong key or model
+// name, exit 2 like a missing pipeline configuration) or no answer after all retries (exit 3).
+// Returns true and fills result when that is the case.
+bool abort_on(const LlmProvider& model, const LlmResponse& resp, FixResult& result) {
+    if (!resp.permanent && !resp.unreachable) return false;
+    const std::string who = model.role() + " " + model.label();
+    result.abort_code = resp.permanent ? 2 : 3;
+    result.abort_reason = resp.permanent
+        ? who + ": " + resp.error + " - API-Key und Modellname von '" + model.provider() + "' prüfen"
+        : who + " nicht erreichbar (" + resp.error + ") - Verbindung und Anbieter-Status prüfen";
+    result.success = false;
+    result.failure_reason = result.abort_reason;
+    return true;
+}
+
 } // namespace
 
 FixResult OpenAIClient::fix_code_single(const FixRequest& req) const {
@@ -593,13 +626,18 @@ FixResult OpenAIClient::fix_code_single(const FixRequest& req) const {
     LlmResponse resp = fixer_.chat(FIX_INSTRUCTIONS, fix_input(req), DEBUGGER_MAX_TOKENS);
     if (!resp.ok) {
         std::cout << "  " << tag << " " << resp.error << "\n";
-        return failed_fix("Modellaufruf fehlgeschlagen: " + resp.error);
+        FixResult failed = failed_fix("Modellaufruf fehlgeschlagen: " + resp.error);
+        abort_on(fixer_, resp, failed);
+        return failed;
     }
 
     const RequestFile* target = nullptr;
     if (!parse_fix(resp.text, request_files(req.source_code), tag, result, target)) {
-        return failed_fix("Ungültige Antwort des Modells (kein verwertbarer Fix)");
+        FixResult failed = failed_fix("Ungültige Antwort des Modells (kein verwertbarer Fix)");
+        failed.retry_pointless = result.retry_pointless;
+        return failed;
     }
+    if (result.success && build_file_rejected(req, result)) return failed_fix(result, "Build-/Konfigurationsdatei nicht erlaubt");
     if (!result.success) result.failure_reason = "Modell meldet success=false";
     return result;
 }
@@ -613,23 +651,30 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
     LlmResponse resp = debugger_.chat(FIX_INSTRUCTIONS, fixInput, DEBUGGER_MAX_TOKENS);
     if (!resp.ok) {
         std::cout << "  " << dbgTag << " " << resp.error << "\n";
-        return failed_fix("Debugger: Modellaufruf fehlgeschlagen: " + resp.error);
+        FixResult failed = failed_fix("Debugger: Modellaufruf fehlgeschlagen: " + resp.error);
+        abort_on(debugger_, resp, failed);
+        return failed;
     }
 
     FixResult fix;
     const RequestFile* target = nullptr;
     if (!parse_fix(resp.text, files, dbgTag, fix, target)) {
-        return failed_fix("Debugger: ungültige Antwort (kein verwertbarer Fix)");
+        FixResult failed = failed_fix("Debugger: ungültige Antwort (kein verwertbarer Fix)");
+        failed.retry_pointless = fix.retry_pointless;
+        return failed;
     }
     if (!fix.success) {
         std::cout << "  " << dbgTag << " meldet success=false – kein Fix\n";
         return failed_fix(fix, "Debugger meldet success=false");
     }
     std::cout << "  " << dbgTag << " Fix für " << fix.file_path << "\n";
+    // Before Reviewer and Verifier: a discarded proposal must not cost further model calls.
+    if (build_file_rejected(req, fix)) return failed_fix(fix, "Build-/Konfigurationsdatei nicht erlaubt");
 
     std::string diff = unified_diff(target->content, fix.fixed_code, target->path);
     if (diff.empty()) {
         std::cout << "  [Debugger] Fix ändert nichts am Code – Versuch verworfen\n";
+        fix.retry_pointless = true;
         return failed_fix(fix, "Debugger-Fix ändert nichts am Code");
     }
 
@@ -638,7 +683,9 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
     resp = reviewer_.chat(REVIEWER_INSTRUCTIONS, review_input(req, files, *target, diff), REVIEW_MAX_TOKENS);
     if (!resp.ok) {
         std::cout << "  " << revTag << " " << resp.error << "\n";
-        return failed_fix(fix, "Reviewer: Modellaufruf fehlgeschlagen: " + resp.error);
+        FixResult failed = failed_fix(fix, "Reviewer: Modellaufruf fehlgeschlagen: " + resp.error);
+        abort_on(reviewer_, resp, failed);
+        return failed;
     }
     Review review = parse_review(resp.text);
     if (!review.valid) {
@@ -666,10 +713,13 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
         resp = debugger_.chat(FIX_INSTRUCTIONS, revisionInput, DEBUGGER_MAX_TOKENS);
         if (!resp.ok) {
             std::cout << "  [Debugger] " << resp.error << "\n";
-            return failed_fix(fix, "Reviewer fordert Änderungen; Überarbeitung fehlgeschlagen: " + resp.error);
+            FixResult failed = failed_fix(fix, "Reviewer fordert Änderungen; Überarbeitung fehlgeschlagen: " + resp.error);
+            abort_on(debugger_, resp, failed);
+            return failed;
         }
         FixResult revised;
         if (!parse_fix(resp.text, files, "[Debugger]", revised, target)) {
+            fix.retry_pointless = revised.retry_pointless;
             return failed_fix(fix, "Reviewer fordert Änderungen; Überarbeitung ungültig");
         }
         fix = revised;
@@ -682,13 +732,16 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
         diff = unified_diff(target->content, fix.fixed_code, target->path);
         if (diff.empty()) {
             std::cout << "  [Debugger] Überarbeitung ändert nichts am Code – Versuch verworfen\n";
+            fix.retry_pointless = true;
             return failed_fix(fix, "Überarbeitung ändert nichts am Code");
         }
 
         resp = reviewer_.chat(REVIEWER_INSTRUCTIONS, review_input(req, files, *target, diff), REVIEW_MAX_TOKENS);
         if (!resp.ok) {
             std::cout << "  [Reviewer] " << resp.error << "\n";
-            return failed_fix(fix, "Reviewer: Modellaufruf fehlgeschlagen: " + resp.error);
+            FixResult failed = failed_fix(fix, "Reviewer: Modellaufruf fehlgeschlagen: " + resp.error);
+            abort_on(reviewer_, resp, failed);
+            return failed;
         }
         review = parse_review(resp.text);
         if (!review.valid) {
@@ -722,7 +775,17 @@ FixResult OpenAIClient::fix_code_pipeline(const FixRequest& req) const {
     resp = verifier_.chat(VERIFIER_INSTRUCTIONS, verifyInput, REVIEW_MAX_TOKENS);
     if (!resp.ok) {
         std::cout << "  " << verTag << " " << resp.error << "\n";
-        return failed_fix(fix, "Verifier: Modellaufruf fehlgeschlagen: " + resp.error);
+        if (resp.unreachable) {
+            // Temporary outage: do not throw the fix away, the build / re-run that follows is the check
+            fix.verification.skipped = true;
+            fix.verification.note = "Verifier nicht erreichbar, Fix ohne Verifier geprüft (" + resp.error + ")";
+            std::cout << "  " << verTag << " WARNUNG: Verifier nicht erreichbar, Fix ohne Verifier geprüft\n";
+            fix.success = true;
+            return fix;
+        }
+        FixResult failed = failed_fix(fix, "Verifier: Modellaufruf fehlgeschlagen: " + resp.error);
+        abort_on(verifier_, resp, failed);
+        return failed;
     }
     json verdict = parse_agent_json(resp.text);
     if (verdict.is_null() || !verdict.contains("confirmed") || !verdict["confirmed"].is_boolean()) {

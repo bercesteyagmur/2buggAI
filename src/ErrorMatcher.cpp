@@ -38,7 +38,10 @@ std::vector<std::string> ErrorMatcher::match(const std::string& error_output, co
 
     for (const auto& errorCategory  : checklist) {
 
-        if (!errorCategory.language.empty() && errorCategory.language != "general" && errorCategory.language != language) {
+        // Kotlin projects are built and run like Java projects (language "java")
+        const bool kotlinOnJvm = errorCategory.language == "kotlin" && language == "java";
+        if (!errorCategory.language.empty() && errorCategory.language != "general" && errorCategory.language != language
+            && !kotlinOnJvm) {
             continue;
         }
 

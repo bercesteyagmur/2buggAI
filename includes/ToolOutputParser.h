@@ -29,6 +29,7 @@ public:
     static std::vector<CodeError> parseTsc(const std::string& output);
     static std::vector<CodeError> parseEslint(const std::string& output);
     static std::vector<CodeError> parseJest(const std::string& output);       // jest, vitest
+    static std::vector<CodeError> parseKotlin(const std::string& output);     // kotlinc / Gradle compileKotlin
     static std::vector<CodeError> parseSql(const std::string& output);        // SQL dry run, alembic
     static std::vector<CodeError> parseSqlfluff(const std::string& output);
     static std::vector<CodeError> parseGeneric(const std::string& output);    // custom commands

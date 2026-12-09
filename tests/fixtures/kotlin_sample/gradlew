@@ -1,0 +1,29 @@
+#!/bin/sh
+# Stand-in for the Gradle wrapper (offline test, see README.md).
+cd "$(dirname "$0")" || exit 1
+[ "$1" = "--stop" ] && exit 0
+# Without JAVA_HOME the system Java (too new for this Gradle) would run: same failure as the real wrapper
+if [ ! -x "${JAVA_HOME:-/nonexistent}/bin/java" ]; then
+    echo "FAILURE: Build failed with an exception."
+    echo "> Unsupported class file major version 69"
+    echo "Caused by: java.lang.IllegalArgumentException at org.codehaus.groovy.vmplugin.v7.Java7.<clinit> (ClassReader.java)"
+    exit 1
+fi
+mkdir -p build && echo "$JAVA_HOME" > build/java_home
+if grep -q 'val count: Int = "three"' src/main/kotlin/demo/Main.kt; then
+    echo "> Task :compileKotlin FAILED"
+    echo "e: file://$PWD/src/main/kotlin/demo/Main.kt:4:22 Type mismatch: inferred type is String but Int was expected"
+    echo ""
+    echo "FAILURE: Build failed with an exception."
+    exit 1
+fi
+mkdir -p build/tmp build/libs
+cat > build/tmp/App.java <<'JAVA'
+public class App {
+    public static void main(String[] args) {
+        System.out.println("count = 3");
+    }
+}
+JAVA
+javac -d build/tmp build/tmp/App.java && jar cfe build/libs/app.jar App -C build/tmp App.class || exit 1
+echo "BUILD SUCCESSFUL"

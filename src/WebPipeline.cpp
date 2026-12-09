@@ -399,6 +399,7 @@ int WebPipeline::runWithHooks(const WebPipelineOptions& options, const PipelineH
         if (extra.contains("stack")) rr.setStack(extra["stack"]);
     };
     updateStack();
+    rr.setComponents(LanguageDetector::detectComponents(targetPath));
 
     // ================= Phase 1: setup, every step once =================
     banner("PHASE 1/5: SETUP (einmal, " + std::to_string(lim.setupTimeout) + " s/Schritt, Budget "

@@ -15,6 +15,7 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <unistd.h>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -105,6 +106,74 @@ bool WebEnvironmentManager::commandExists(const std::string& command) {
     return system(cmd.c_str()) == 0;
 }
 
+// "1.8" -> "8", "17.0.2" -> "17"; leer/unbrauchbar -> "17" (kein Rückgriff auf das System-Java)
+std::string WebEnvironmentManager::normalizeJdkVersion(std::string v) {
+    if (v.rfind("1.", 0) == 0) v = v.substr(2);
+    v = v.substr(0, v.find('.'));
+    return !v.empty() && std::all_of(v.begin(), v.end(), ::isdigit) ? v : "17";
+}
+
+// JDK-Verzeichnis zur Version (JVM_DIR_OVERRIDE ersetzt /usr/lib/jvm, für Tests). Reihenfolge: suchen,
+// apt (sudoRun: sudo -n, mit Terminal interaktiv),
+// Temurin ohne root nach ~/.cache/buggai/jdk-N. "" = kein JDK verfügbar (nie auf das System-Java ausweichen).
+std::string WebEnvironmentManager::jdkHome(const std::string& version) {
+    static std::map<std::string, std::string> known;   // kein zweiter Install-/Download-Versuch je Version
+    const auto hit = known.find(version);
+    if (hit != known.end()) return hit->second;
+
+    const char* base = std::getenv("JVM_DIR_OVERRIDE");
+    const char* userHome = std::getenv("HOME");
+    const std::string cache = userHome && *userHome ? std::string(userHome) + "/.cache/buggai/jdk-" + version : "";
+    const std::string find = "ls -d " + ShellQuote::quote(base ? base : "/usr/lib/jvm") + "/java-" + version + "-openjdk-* 2>/dev/null | head -n 1";
+    auto locate = [&]() {
+        std::string home = trim(readCommandOutput(find));
+        if (home.empty() && !cache.empty() && access((cache + "/bin/java").c_str(), X_OK) == 0) home = cache;
+        return home;
+    };
+
+    std::string home = locate();
+    if (home.empty()) {
+        const std::string pkg = "openjdk-" + version + "-jdk-headless";
+        std::cout << "Installing: " << pkg << "\n";
+        sudoRun("sh -c " + ShellQuote::quote("apt-get update -qq && apt-get install -y " + pkg), "", false);  // Ergebnis zählt erst beim erneuten Suchen
+        home = locate();
+    }
+    if (home.empty() && !cache.empty()) {
+        const std::string arch = trim(readCommandOutput("uname -m")) == "aarch64" ? "aarch64" : "x64";
+        std::cout << "No root install possible, downloading Temurin " << version << " to " << cache << "\n";
+        const std::string q = ShellQuote::quote(cache);
+        if (system(("mkdir -p " + q + " && curl -fsSL https://api.adoptium.net/v3/binary/latest/" + version + "/ga/linux/" + arch
+                    + "/jdk/hotspot/normal/eclipse | tar -xz -C " + q + " --strip-components=1 || { rm -rf " + q + "; false; }").c_str()) != 0) {}
+        home = locate();
+    }
+    if (!home.empty()) std::cout << "[setup] JDK: " << home << "\n";
+    return known[version] = home;
+}
+
+// Text mit dem Schlüsselwort des Checklisten-Eintrags env_jdk_missing (Umgebungsproblem, kein Fix-Versuch)
+std::string WebEnvironmentManager::jdkMissing(const std::string& version) {
+    return "env_jdk_missing: JDK " + version + " nicht verfügbar (sudo apt install openjdk-" + version + "-jdk-headless und Download nach ~/.cache/buggai/jdk-"
+           + version + " fehlgeschlagen). Kein Build mit dem System-Java.\n";
+}
+
+std::string WebEnvironmentManager::javaEnvFor(const std::string& home) {
+    if (home.empty()) return "";   // JDK nicht auffindbar/installierbar: der Build meldet das selbst
+    return "export JAVA_HOME=" + ShellQuote::quote(home) + " PATH=" + ShellQuote::quote(home + "/bin") + ":\"$PATH\" && ";
+}
+
+bool WebEnvironmentManager::sudoRun(const std::string& args, const std::string& display, bool hint, bool quiet) {
+    const std::string tail = quiet ? " > /dev/null 2>&1" : "";
+    if (system(("sudo -n " + args + tail).c_str()) == 0) return true;
+    if (isatty(STDIN_FILENO)) {
+        std::cout << "sudo -n failed, retrying with sudo password prompt\n";
+        if (system(("sudo " + args + tail).c_str()) == 0) return true;
+    } else if (hint) {
+        std::cout << "[UMGEBUNGSPROBLEM] Ohne Passwort und ohne Terminal nicht möglich. Bitte ausführen: sudo "
+                  << (display.empty() ? args : display) << "\n";
+    }
+    return false;
+}
+
 bool WebEnvironmentManager::aptInstall(const std::vector<std::string>& packages) {
     if (packages.empty()) return true;
 
@@ -118,8 +187,8 @@ bool WebEnvironmentManager::aptInstall(const std::vector<std::string>& packages)
     }
 
     std::cout << "Installing:" << list << "\n";
-    std::string cmd = "sudo -n apt-get update -qq && sudo -n apt-get install -y" + list;
-    return system(cmd.c_str()) == 0;
+    return sudoRun("sh -c " + ShellQuote::quote("apt-get update -qq && apt-get install -y" + list),
+                   "apt-get update -qq && apt-get install -y" + list);
 }
 
 SetupStep WebEnvironmentManager::runStep(const std::string& name,
@@ -139,6 +208,7 @@ SetupStep WebEnvironmentManager::runStep(const std::string& name,
     SetupStep step;
     step.name = name;
     step.command = command;
+    step.dir = projectPath;
     const auto start = std::chrono::steady_clock::now();
     step.result = run_process("cd " + ShellQuote::quote(projectPath) + " && " + command, options);
     step.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -264,9 +334,11 @@ bool WebEnvironmentManager::ensureNode(const std::string& projectPath) {
     std::cout << "Installing Node.js " << required << " from NodeSource...\n";
     if (!commandExists("curl")) aptInstall({"curl"});
 
-    std::string cmd = "curl -fsSL https://deb.nodesource.com/setup_" + std::to_string(required)
-                    + ".x | sudo -n -E bash - && sudo -n apt-get install -y nodejs";
-    return system(cmd.c_str()) == 0;
+    // mktemp: root runs this file, so no predictable path in /tmp
+    const std::string script = trim(readCommandOutput("mktemp /tmp/buggai_nodesource.XXXXXX"));
+    if (script.empty()) return false;
+    if (system(("curl -fsSL https://deb.nodesource.com/setup_" + std::to_string(required) + ".x -o " + ShellQuote::quote(script)).c_str()) != 0) return false;
+    return sudoRun("-E bash " + ShellQuote::quote(script)) && aptInstall({"nodejs"});
 }
 
 bool WebEnvironmentManager::ensurePackageManager(const std::string& pm) {
@@ -277,10 +349,10 @@ bool WebEnvironmentManager::ensurePackageManager(const std::string& pm) {
         return false;
     }
 
-    if (system("sudo -n corepack enable > /dev/null 2>&1") == 0 && commandExists(pm)) {
+    if (sudoRun("corepack enable", "", false, true) && commandExists(pm)) {
         return true;
     }
-    return system(("sudo -n npm install -g " + pm).c_str()) == 0;
+    return sudoRun("npm install -g " + ShellQuote::quote(pm));
 }
 
 std::string WebEnvironmentManager::detectPackageManager(const std::string& projectPath) {
@@ -372,7 +444,7 @@ bool WebEnvironmentManager::setupDatabase(const std::string& projectPath, const 
         if (!commandExists("mariadb") && !commandExists("mysql")) {
             if (!aptInstall({"mariadb-server"})) return false;
         }
-        if (system("sudo -n service mariadb start > /dev/null 2>&1 || sudo -n service mysql start > /dev/null 2>&1") != 0) {}  // Ergebnis bewusst ignoriert
+        if (!sudoRun("service mariadb start", "", false, true)) sudoRun("service mysql start", "", false, true);  // Ergebnis bewusst ignoriert
 
         std::string sql =
             "CREATE DATABASE IF NOT EXISTS `" + db + "`;"
@@ -384,7 +456,7 @@ bool WebEnvironmentManager::setupDatabase(const std::string& projectPath, const 
             "GRANT ALL PRIVILEGES ON `" + db + "`.* TO '" + user + "'@'127.0.0.1';"
             "FLUSH PRIVILEGES;";
         std::cout << "MySQL/MariaDB database '" << db << "' for user '" << user << "'\n";
-        return system(("sudo -n mysql -e " + ShellQuote::quote(sql)).c_str()) == 0;
+        return sudoRun("mysql -e " + ShellQuote::quote(sql), "mysql -e '<SQL: Datenbank, Benutzer, Passwort>'");
     }
 
     if (dbConnection == "pgsql") {
@@ -393,7 +465,7 @@ bool WebEnvironmentManager::setupDatabase(const std::string& projectPath, const 
         if (!commandExists("psql")) {
             if (!aptInstall({"postgresql"})) return false;
         }
-        if (system("sudo -n service postgresql start > /dev/null 2>&1") != 0) {}  // Ergebnis bewusst ignoriert
+        sudoRun("service postgresql start", "", false, true);  // Ergebnis bewusst ignoriert
 
         std::string role =
             "DO $$ BEGIN "
@@ -401,10 +473,9 @@ bool WebEnvironmentManager::setupDatabase(const std::string& projectPath, const 
             "CREATE ROLE \"" + user + "\" LOGIN; END IF; END $$;"
             "ALTER ROLE \"" + user + "\" WITH LOGIN CREATEDB PASSWORD '" + password + "';";
         std::cout << "PostgreSQL database '" << db << "' for user '" << user << "'\n";
-        if (system(("sudo -n -u postgres psql -q -c " + ShellQuote::quote(role)).c_str()) != 0) return false;
+        if (!sudoRun("-u postgres psql -q -c " + ShellQuote::quote(role), "-u postgres psql -q -c '<SQL: Rolle, Passwort>'")) return false;
 
-        if (system(("sudo -n -u postgres createdb -O " + ShellQuote::quote(user) + " " + ShellQuote::quote(db)
-                + " > /dev/null 2>&1").c_str()) != 0) {}  // Ergebnis bewusst ignoriert
+        sudoRun("-u postgres createdb -O " + ShellQuote::quote(user) + " " + ShellQuote::quote(db), "", false, true);  // Ergebnis bewusst ignoriert
         return true;
     }
 
@@ -689,6 +760,131 @@ void WebEnvironmentManager::printSetupProblems(const std::vector<SetupStep>& ste
     }
     std::cout << "Das Debugging läuft ohne diese Abhängigkeiten weiter; Prüfungen, die sie brauchen,\n"
                  "werden übersprungen. Fehlende Tools selbst installieren oder mit --auto-install starten.\n\n";
+}
+
+std::vector<SetupStep> WebEnvironmentManager::setupComponents(const std::string& projectPath,
+                                                              const std::vector<Component>& components) {
+    std::vector<SetupStep> steps;
+    // run_capture streamt die Ausgabe schon live; nur nicht gestreamte Schritte (printOutput) hier ausgeben
+    // Stages run one after the other (infrastructure -> backend -> frontend): the first failing
+    // step stops everything that depends on it.
+    std::string failedStep, failedOutput;
+    auto add = [&](const SetupStep& s, bool printOutput = false) {
+        steps.push_back(s);
+        if (!s.ok() && failedStep.empty()) {
+            failedStep = s.name;
+            failedOutput = s.result.output.size() > 4000 ? s.result.output.substr(s.result.output.size() - 4000) : s.result.output;
+        }
+        std::cout << (s.ok() ? "✓ " : "✗ ") << s.name << "\n";
+        if (!s.ok() && printOutput) std::cout << s.result.output << "\n";
+        return s.ok();
+    };
+    auto dirOf = [&](const Component& c) { return (fs::path(projectPath) / c.path).lexically_normal(); };
+    auto fixedStep = [](const std::string& name, const std::string& command, bool ok, const std::string& output) {
+        SetupStep s;
+        s.name = name;
+        s.command = command;
+        s.result.exit_code = ok ? 0 : 1;
+        s.result.output = output;
+        return s;
+    };
+
+    std::cout << "\n╔══════════════════════════════════════════════════════════╗\n";
+    std::cout << "║  PROJECT SETUP (Infrastructure / Backend / Frontend)     ║\n";
+    std::cout << "╚══════════════════════════════════════════════════════════╝\n";
+
+    // Not built because a step before it failed. Failed, with the output of that step (so its
+    // environment problems still show up in the analysis of the dependent component).
+    auto skip = [&](const std::string& name, const fs::path& dir) {
+        SetupStep s = fixedStep(name + ": nicht gebaut (abhängig von '" + failedStep + "')", "", false,
+                                "Übersprungen: '" + failedStep + "' ist fehlgeschlagen.\n" + failedOutput);
+        s.dir = dir.string();
+        add(s);
+    };
+
+    // Infrastruktur (db / queue / search / storage / proxy): pro Compose-Ordner nur diese Dienste
+    // starten, nicht die eigenen Anwendungs-Container (die werden lokal gebaut und gestartet).
+    auto isInfra = [](const Component& c) {
+        return c.build == "docker" && !c.service.empty() && c.role != "app";
+    };
+    std::set<std::string> composeDirs;
+    for (const auto& c : components) {
+        if (!isInfra(c) || !composeDirs.insert(c.path).second) continue;
+        const std::string dir = dirOf(c).string();
+        std::vector<std::string> services;
+        for (const auto& d : components) {
+            if (isInfra(d) && d.path == c.path && std::find(services.begin(), services.end(), d.service) == services.end())
+                services.push_back(d.service);
+        }
+        std::string list, quoted;
+        bool waitHealthy = false;   // --wait only pays off when a started service has a healthcheck
+        for (const auto& s : services) { list += (list.empty() ? "" : ", ") + s; quoted += " " + ShellQuote::quote(s); }
+        for (const auto& d : components) waitHealthy = waitHealthy || (isInfra(d) && d.path == c.path && d.healthcheck);
+
+        const std::string running = readCommandOutput("cd " + ShellQuote::quote(dir)
+            + " && docker compose ps --status running --format '{{.Service}}' 2>/dev/null");
+        std::istringstream runningLines(running);
+        std::set<std::string> runningServices;
+        for (std::string line; std::getline(runningLines, line);) runningServices.insert(trim(line));
+        const bool allRunning = std::all_of(services.begin(), services.end(),
+                                            [&](const std::string& s) { return runningServices.count(s) > 0; });
+        if (allRunning) {
+            add(fixedStep("infra " + c.path + ": läuft bereits (" + list + ")", "docker compose ps", true, running));
+        } else {
+            add(runStep("infra " + c.path + ": docker compose up (" + list + ")", dir,
+                        std::string("docker compose up -d ") + (waitHealthy ? "--wait " : "") + "--no-deps" + quoted));
+        }
+    }
+
+    for (const auto& c : components) {
+        if (c.role != "backend") continue;
+        const fs::path dir = dirOf(c);
+        const bool maven = c.build == "maven";
+        const std::string wrapper = maven ? "mvnw" : "gradlew";
+        // Gradle: gradlew only works together with gradle/wrapper/gradle-wrapper.jar, else use gradle
+        const bool hasWrapper = fs::exists(dir / wrapper) && (maven || fs::exists(dir / "gradle/wrapper/gradle-wrapper.jar"));
+
+        // Untermodul ohne eigenen Wrapper baut der Eltern-Build mit
+        const bool parentBuilds = std::any_of(components.begin(), components.end(), [&](const Component& p) {
+            return &p != &c && p.role == "backend" && (p.path == "." || c.path.rfind(p.path + "/", 0) == 0);
+        });
+        if (parentBuilds && !hasWrapper) continue;
+        if (!failedStep.empty()) { skip("backend " + c.path, dir); continue; }
+
+        // c.version ist "java 17" bzw. "java 1.8"; nie das System-Java nehmen
+        const std::string version = normalizeJdkVersion(c.version.rfind("java ", 0) == 0 ? c.version.substr(5) : "");
+        const std::string home = jdkHome(version);
+        if (!add(fixedStep("backend " + c.path + ": JDK " + version, "ls /usr/lib/jvm", !home.empty(),
+                           home.empty() ? jdkMissing(version) : home), true)) {
+            continue;
+        }
+        const std::string javaEnv = javaEnvFor(home);
+
+        std::string tool = maven ? "mvn" : "gradle";
+        if (hasWrapper) {
+            tool = "chmod +x " + wrapper + " && ./" + wrapper;
+        } else if (!commandExists(tool)) {
+            aptInstall({maven ? "maven" : "gradle"});
+        }
+        add(runStep("backend " + c.path + ": " + c.build + " build", dir.string(),
+                    javaEnv + (maven ? tool + " -B package -DskipTests"
+                   : (hasWrapper ? tool + " --stop >/dev/null 2>&1; " : "") + tool + " build -x test -Dorg.gradle.java.home=" + ShellQuote::quote(home))));
+    }
+
+    for (const auto& c : components) {
+        if (c.role != "frontend") continue;
+        const std::string dir = dirOf(c).string();
+        if (!failedStep.empty()) { skip("frontend " + c.path, dir); continue; }
+        if (!ensureNode(dir)) std::cerr << "Could not install Node.js\n";
+
+        // npm ci braucht ein Lockfile
+        const std::string install = fs::exists(fs::path(dir) / "package-lock.json") ? "npm ci" : "npm install";
+        if (add(runStep("frontend " + c.path + ": " + install, dir, install))) {
+            add(runStep("frontend " + c.path + ": npm run build", dir, "npm run build"));
+        }
+    }
+
+    return steps;
 }
 
 void WebEnvironmentManager::printSummary(const std::vector<SetupStep>& steps, const std::string& title) {

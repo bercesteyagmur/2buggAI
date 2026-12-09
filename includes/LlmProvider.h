@@ -18,6 +18,9 @@ struct LlmResponse {
     std::string text;         // choices[0].message.content
     std::string raw_json;     // komplette API-Antwort
     std::string error;        // lesbare Ursache, wenn !ok
+    // Why the call failed, for the fix loop:
+    bool permanent = false;   // HTTP 401 / 403 / 404: wrong key or model name, trying again cannot help
+    bool unreachable = false; // HTTP 429 / 5xx, timeout or network error after all retries
 };
 
 class LlmProvider {
@@ -50,6 +53,7 @@ public:
     static nlohmann::json usageJson();
 
     const std::string& role() const { return role_; }
+    const std::string& provider() const { return cfg_.provider; }
     std::string label() const { return cfg_.provider + "/" + cfg_.model; }
 
 private:

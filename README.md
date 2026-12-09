@@ -104,11 +104,12 @@ The Makefile requires `g++` with C++20 support and `libcurl`. Both are provided 
 | `-e`, `--extensions` | Filter by file extensions (e.g. `-e .cpp,.h`) |
 | `--stack <mode>` | Fullstack detection: `auto` (default), `fullstack` (force), `legacy` (off). See [Fullstack projects](#fullstack-projects) |
 | `--json-out <file>` | Write full JSON report to file (and, automatically, `<file>.pdf`, see [PDF reports](#pdf-reports)) |
+| `--detect-components` | Only detect project components (table + `components` in JSON), then exit; no fix description needed |
 | `--no-pdf` | Do not write PDF reports |
 | `--no-pdf-combined` | Do not write the combined PDF of the run |
 | `--pdf-per-iteration` | Also write one PDF after every fix iteration |
 | `--pdf-dir <dir>` | Write the PDFs into this folder instead of next to the JSON file |
-| `--run-timeout <sec>` | Time limit for each run of the target program (default `120`, `0` = no limit). A server that is still running at the limit is stopped and counted as a timeout, not as a crash |
+| `--run-timeout <sec>` | Time limit for each run of the target program (default `120`, `0` = no limit). A server that is still running at the limit is stopped and counted as a timeout, not as a crash (the report tells the final analysis it is no error). A Spring Boot JAR is stopped as soon as it logs `Started <Class> in ...` and counts as success |
 | `--api-url <url>` | Override OpenAI API base URL |
 | `--api-token <token>` | Set OpenAI API key via CLI |
 | `--` | Arguments after `--` are forwarded to the target program |
@@ -185,6 +186,52 @@ The tool reads source files from disk before each fix attempt, fully rebuilds th
 | Spring Boot + `build.gradle` | `gradle build` |
 | Nested module with `pom.xml` / `build.gradle` | recurse into module |
 | None of the above | `javac` |
+
+### Component detection
+
+For every project folder the tool prints a table `PATH | ROLE | LANGUAGES | BUILD | FRAMEWORK | VERSION` and stores the same data as `components` in the JSON report. `./buggy ./my_project --detect-components` stops after this step.
+
+| Role | Detected from |
+|------|---------------|
+| `db` | `postgres`/`mysql` image in `compose.yml` / `docker-compose.yml` (version = image tag), otherwise folders with `*.sql` |
+| `backend` | every folder with `pom.xml` / `build.gradle(.kts)` (nested modules included), Spring Boot, Java version from `java.version`, `maven.compiler.release`, `JavaLanguageVersion.of(..)` etc. |
+| `frontend` | `package.json` with Angular (`angular.json` / `@angular/core`) or React; other `package.json` → `node` |
+
+Source files are counted for the deepest backend/frontend folder they lie in. `node_modules`, `target`, `build`, `dist`, `.angular`, `.gradle` and `.git` are skipped.
+
+### Component setup
+
+If a Java/Kotlin backend or an Angular/React frontend is detected (PHP projects stay with the web pipeline), the project is set up locally before the analysis. Each step prints `✓` or `✗`; failing steps show their output.
+
+| Component | Steps |
+|-----------|-------|
+| infrastructure (compose: `db` / `queue` / `search` / `storage` / `proxy`) | `docker compose up -d [--wait] --no-deps <services>` for the infrastructure services only (`--wait` when one has a healthcheck), skipped if they already run. Own applications (`build:`, or named app / webui / worker) and every service that `depends_on` one of them, directly or indirectly (`ready`, init / wait helpers), are not started and not listed as infrastructure |
+| `backend` | JDK from the detected Java version (toolchain / `sourceCompatibility` / pom `java.version` / `maven.compiler.release`; 17 if none; `/usr/lib/jvm/java-<v>-openjdk-*`, else `sudo -n apt install openjdk-<v>-jdk-headless`, with a terminal on stdin `sudo apt install` that asks for the password itself, else a rootless Temurin download to `~/.cache/buggai/jdk-<v>`; if all fail: `env_jdk_missing`, no build, no fix attempt; logged as `[setup] JDK: <path>`), always exported as `JAVA_HOME`/`PATH` for the build (never the system Java; the Fix-Loop rebuilds in `Compiler` do the same), then `./mvnw` / `mvn -B package -DskipTests` or `./gradlew --stop` + `./gradlew` / `gradle build -x test -Dorg.gradle.java.home=<JDK>`; sub-modules without their own wrapper are built by the parent. The analysis reuses this build (no second `clean install`); a Spring Boot jar is started for at most 60 s, a timeout counts as "server running". The old Java path (`Compiler`) also prefers `mvnw` and installs `maven` via apt if neither exists |
+| `frontend` | `npm ci` (`npm install` without `package-lock.json`), then `npm run build` |
+
+### Quality gate and build files
+- If a build fails only in quality tasks (`spotbugs*`, `checkstyle*`, `pmd*`, `spotlessCheck`, `sonar*`, `jacoco*Verification`, `detekt`, `ktlint`; Maven: the same plugins' goals), `ErrorDetection` reports `quality_gate_failure` instead of the tool's messages. It is not a code bug: no fix attempt, the build is repeated without those tasks (`./gradlew -x <task>`, Maven `-D<plugin>.skip=true`). If it compiles and the tests run, the project counts as successful; the note `quality gate failed: <task>, Report: <path>` is in the fix report and in the JSON (`quality_gate`).
+- The debugger may only change `build.gradle(.kts)`, `settings.gradle(.kts)`, `pom.xml`, `gradle.properties`, `docker-compose*`, `Dockerfile*`, `package.json`, `package-lock.json`, `tsconfig*.json`, `angular.json`, `vite/webpack.config.*`, `application*.properties/yml` if the error output names exactly that file with a line (`Build file '…/build.gradle' line: 12`, `pom.xml @ line 5`, `Dockerfile:7`). Other proposals are discarded without using up an attempt (after 3 discarded proposals the error is given up). The check runs right after the Debugger answer, before Reviewer and Verifier, so a discarded proposal costs no further model calls. Exception: for `missing_main_manifest`, `class_not_found` and `jdbc_driver_missing` the fix lies in `pom.xml` / `build.gradle(.kts)`, which are allowed there. Only the Java/Kotlin/TypeScript/SQL fix loop in `main.cpp` uses this rule, not WebPipeline/StackPipeline.
+
+### Tests that need Docker, final AI report
+- Testcontainers tests without a Docker daemon (`DockerClientProviderStrategy`, `Could not find a valid Docker environment`, `initializationError` together with Docker) are the environment problem `env_tests_need_docker`: no fix attempt. If only test tasks failed (the code compiled), the run prints `kompiliert, Tests brauchen Docker` and the JSON has `build_status: "compiled, tests need Docker"`.
+- The final AI report only names bugs that the log or compiler output prove. When the result is an environment problem, `quality_gate_failure` or "no errors", the JSON sent to the model carries an `analysis_scope` and no source code, and the report states just that.
+
+### Kotlin (Spring Boot + Gradle)
+
+`.kt` / `.kts` files count as Kotlin and share the component (and the Java build/run flow, language `java`) with Java files; the component table shows e.g. `java:1 kotlin:1`. `build.gradle.kts` / `build.gradle` are detected as Gradle, the plugin `org.springframework.boot` as framework `spring-boot`. Gradle projects are built with `./gradlew` (when `gradle/wrapper/gradle-wrapper.jar` exists, no Gradle download and the JDK the build file asks for), otherwise with `gradle`. Kotlin compiler lines (`e: file:///…/Main.kt:4:22 Type mismatch …`, also the older `e: /…/Main.kt: (4, 22): …`) give file and line for the report and are classified by the `kotlin` entries of `errorchecklist.txt` (`kotlin_unresolved_reference`, `kotlin_type_mismatch`, `kotlin_no_applicable_candidate`, `kotlin_null_safety`, …). Test: case `kotlin` in `tests/run_mock_tests.sh` with `tests/fixtures/kotlin_sample` (a `gradlew` stand-in, no network).
+
+### TypeScript / Angular / SQL error patterns
+
+`ToolOutputParser` reads `tsc` (`file.ts(12,5): error TS2322`, `file.ts:12:5 - error TS…`), Angular CLI builds (`Error: ` prefix, `NG…` template codes, colour codes, esbuild `✘ [ERROR] …` with the location on the next lines), psql (`psql:file.sql:2: ERROR: …`) and Flyway (`Message` / `Location` / `Line` of a failed migration). Checklist entries: `ng_template_error`, `ng_build_failed`, `js_module_not_found` (Node `MODULE_NOT_FOUND`), `pg_object_not_found` (`relation "x" does not exist`, SQLSTATE 42P01/42703), `pg_syntax_error`, `flyway_checksum_mismatch`, `flyway_migration_failed`, `liquibase_*` and, for Java, `incompatible_types_java`. `password authentication failed` stays an environment problem (`env_db_authentication`).
+
+### Model failures in the fix loop
+
+- HTTP 401 / 403 / 404 from the Debugger, Reviewer, Verifier (or the single fix model) are permanent: the fix loop stops at once with `[ABBRUCH] <role> <provider/model>: HTTP 401 … - API-Key und Modellname … prüfen`, the reports are still written, exit code `2` (like a missing pipeline configuration).
+- Debugger or Reviewer unreachable after all retries (429 / 5xx / timeout / network): the loop stops with a clear message, exit code `3`.
+- Verifier unreachable after all retries: the fix is **not** discarded. `Verifier nicht erreichbar, Fix ohne Verifier geprüft` is printed, the fix is applied and the following build / re-run is the check. The note is in the JSON report (`verification.skipped`, `verification.note`) and the PDF.
+- Reviewer and Verifier calls time out after 60 s, the Debugger after 180 s.
+- Applies to the Java / C / C++ / Python single-target flow in `main.cpp`; the stack and PHP pipelines are unchanged.
 
 ### Python environment management
 
@@ -453,6 +500,7 @@ while errors remain AND round < 20:
         write fixed_code to file_path (CodeChanger)
         recompile + re-run → redetect errors
         if error is gone → mark fixed, move to next
+        if the fix was rejected (path not in the request) or changes no file → stop, give up on this error
     if still failing after 5 attempts → give up on this error, try next
 ```
 
@@ -487,6 +535,11 @@ After the loop, a full report is sent to OpenAI for final analysis. The AI respo
 **Python-specific**
 - `SyntaxError`, `ImportError`, `ModuleNotFoundError`
 - Broken packages inside virtual environment (auto-reinstalled)
+
+**Environment problems (no fix attempt)**
+- `[UMGEBUNGSPROBLEM]` in build or run output: database unreachable, DB login, unknown host, missing command,
+  `env_port_in_use` (`Port 8080 was already in use`, `Address already in use`; names the port, hint `docker ps` / `ss -ltnp`),
+  `env_docker_not_running` (`Cannot connect to the Docker daemon`; hint: start Docker Desktop)
 
 **Platform issues**
 - If platform-specific headers are missing (`windows.h`, `conio.h`, `jni.h`, etc.), the fix loop is skipped and only AI analysis is performed — these are environment issues, not code bugs.
@@ -544,7 +597,8 @@ critical / high / medium / low
 |-----------|-------------|
 | `ArgumentParser` | CLI argument parsing and validation |
 | `FileCollector` | Source file and include dir collection |
-| `LanguageDetector` | Extension-based language detection |
+| `LanguageDetector` | Extension-based language detection and component detection (DB/backend/frontend) |
+| `WebEnvironmentManager` | PHP/JS project setup and component setup (docker compose, JDK + Maven/Gradle, npm) |
 | `Compiler` | C/C++/Java compilation |
 | `JavaProjectDetector` | Detects Maven, Gradle, Spring Boot project types |
 | `EnvironmentManager` | Python virtual environment creation and management |

@@ -27,6 +27,7 @@ public:
     void setPipeline(const std::string& pipeline) noexcept;     // fullstack | php_js | legacy
     void setMode(const std::string& mode) noexcept;
     void setStack(const nlohmann::json& stack) noexcept;
+    void setComponents(const nlohmann::json& components) noexcept;   // LanguageDetector::detectComponents
     void phaseStart(const std::string& phase) noexcept;
     void phaseEnd(const std::string& phase) noexcept;
 
@@ -73,7 +74,7 @@ private:
     nlohmann::json stack_, setup_ = nlohmann::json::array(), checks_ = nlohmann::json::array();
     std::vector<EnvIssue> environment_;
     std::vector<Bug> bugs_;
-    nlohmann::json aiReview_, fixReport_, legacy_;
+    nlohmann::json aiReview_, fixReport_, legacy_, components_;
     bool legacyWroteJson_ = false;
     std::string aiAnalysis_;
     std::vector<std::string> notes_;

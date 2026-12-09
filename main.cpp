@@ -47,6 +47,16 @@ int main(int argc, char** argv) {
         parser.parse(argc, argv);
         WebEnvironmentManager::setAutoInstall(parser.isAutoInstallUsed());
         runLimits() = parser.getLimits();
+
+        if (parser.isDetectComponents()) {
+            const auto components = LanguageDetector::detectComponents(parser.getTargetPath());
+            LanguageDetector::printComponentTable(components);
+            if (!parser.getJsonOutFile().empty()) {
+                std::ofstream(parser.getJsonOutFile()) << nlohmann::json{{"components", components}}.dump(2);
+                std::cout << "JSON Report gespeichert: " << parser.getJsonOutFile() << "\n";
+            }
+            return 0;
+        }
         LlmProvider::validateEnvironment();  // Pipeline: fehlende Keys/Modelle sofort melden
 
         if (parser.isVerbose()) {
@@ -90,6 +100,7 @@ int main(int argc, char** argv) {
         const std::string reportRoot = fs::is_directory(targetPath)
             ? targetPath : fs::path(targetPath).parent_path().string();
         FixReportBuilder fixReport(reportRoot, pdfConfig.contextLines, pdfConfig.language);
+        nlohmann::json qualityGates = nlohmann::json::array();  // failed quality gates (report JSON)
         fixReport.setPipeline(LlmProvider::pipelineEnabled());
         const std::string explanationLanguage = pdfConfig.language == "en" ? "English" : "German";
 
@@ -99,12 +110,25 @@ int main(int argc, char** argv) {
 
         std::vector<std::string> files;
         std::vector<std::string> includeDirs;
+        std::vector<Component> components;
+        std::vector<SetupStep> setupSteps;
 
         //  FILE COLLECT
         if (fs::is_directory(targetPath)) {
             // Ordner
             files = collector.collectSourceFiles(targetPath, parser.isRecursive());
             includeDirs = collector.collectIncludeDirs(targetPath, parser.isRecursive());
+            components = LanguageDetector::detectComponents(targetPath);
+            LanguageDetector::printComponentTable(components);
+
+            // Nur Java/Kotlin-Backends und Angular/React-SPAs; PHP-Projekte richtet die WebPipeline ein
+            const bool setupNeeded = std::any_of(components.begin(), components.end(), [&](const Component& c) {
+                return c.role == "backend" || (c.role == "frontend" && !fs::exists(fs::path(targetPath) / "composer.json"));
+            });
+            if (setupNeeded) {
+                setupSteps = WebEnvironmentManager::setupComponents(targetPath, components);
+                WebEnvironmentManager::printSummary(setupSteps, "COMPONENT SETUP");
+            }
         } else {
             files.push_back(targetPath);
         }
@@ -349,7 +373,19 @@ int main(int argc, char** argv) {
 
                 std::string javaBuildPath = javaProjectDetector.getBuildPath();
 
-                switch (type) {
+                // Hat das Komponenten-Setup dieses Modul schon gebaut, Ergebnis weiterverwenden statt neu zu bauen
+                const bool isMaven = type == JavaProjectType::Maven || type == JavaProjectType::SpringBootMaven;
+                const bool isGradle = type == JavaProjectType::Gradle || type == JavaProjectType::SpringBootGradle;
+                const auto built = std::find_if(setupSteps.begin(), setupSteps.end(), [&](const SetupStep& s) {
+                    return s.name.rfind("backend ", 0) == 0 && !s.dir.empty() && fs::equivalent(s.dir, javaBuildPath);
+                });
+                const bool reuseBuild = (isMaven || isGradle) && built != setupSteps.end();
+                if (reuseBuild) {
+                    std::cout << "Using build result from component setup (" << built->name << ")\n";
+                    program = compiler.useBuildResult(built->result.output, built->ok(), javaBuildPath, isMaven);
+                }
+
+                if (!reuseBuild) switch (type) {
 
                     case JavaProjectType::PlainJava:
                         std::cout << "Detected Plain Java project\n";
@@ -390,7 +426,7 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            if (entry.path().filename() == "build.gradle") {
+            if (entry.path().filename() == "build.gradle" || entry.path().filename() == "build.gradle.kts") {
                 nestedGradle = true;
 
                 std::cout << "Detected nested Gradle module: "
@@ -485,7 +521,7 @@ int main(int argc, char** argv) {
             std::cout << "╚════════════════════════════════════════╝\n\n";
 
             if (detectedLanguage == "java") {
-                gdbRes = run_jdb(program);
+                gdbRes = run_jdb(compiler.javaCommandPrefix() + ShellQuote::quote(program));
             }
             else if (detectedLanguage == "python") {
                 gdbRes = run_pdb(program);
@@ -524,7 +560,26 @@ int main(int argc, char** argv) {
             if (runTimeout > 0) c += "timeout -k 5s " + std::to_string(runTimeout) + "s ";
 
             const bool isJar = program.size() > 4 && program.substr(program.size() - 4) == ".jar";
-            c += isJar ? "java -jar " + ShellQuote::quote(program) : ShellQuote::quote(program);
+            // Spring Boot servers never end: stop the JAR once it logs "Started <Class> in ... seconds"
+            // and count that as success (exit 0); otherwise the JAR's own exit code is kept.
+            static const std::string kStopWhenStarted = R"SH(exec 3<&0
+{ java -jar "$0" "$@" <&3 2>&1 & echo "__BUGGAI_PID__$!"; wait $!; printf '\n__BUGGAI_RC__%s\n' "$?"; } | {
+  p=
+  while IFS= read -r l; do
+    case $l in
+      __BUGGAI_PID__*) p=${l#__BUGGAI_PID__}; continue;;
+      *__BUGGAI_RC__*) [ -n "${l%__BUGGAI_RC__*}" ] && printf '%s\n' "${l%__BUGGAI_RC__*}"; exit "${l##*__BUGGAI_RC__}";;
+    esac
+    printf '%s\n' "$l"
+    case $l in *'Started '*' in '*' seconds'*)
+      echo '[buggyAI] Spring Boot gestartet, Server wird beendet'
+      kill "$p" 2>/dev/null; while kill -0 "$p" 2>/dev/null; do sleep 0.2; done; exit 0;;
+    esac
+  done
+  exit 1
+})SH";
+            c += isJar ? compiler.javaCommandPrefix() + "bash -c " + ShellQuote::quote(kStopWhenStarted) + " " + ShellQuote::quote(program)
+                       : ShellQuote::quote(program);
             for (const auto& arg : passArgs) c += " " + ShellQuote::quote(arg);
             return c;
         };
@@ -662,6 +717,19 @@ int main(int argc, char** argv) {
         ChecklistReader reader;
         auto checklist = reader.load();
 
+        // docker compose up failed in the setup (✗ infra): keep its environment lines (Docker not
+        // running, port already allocated) in the output, so they are reported as environment
+        // problems and the run errors that follow (DB unreachable, ...) stay follow-up errors.
+        std::string setupEnvLines;
+        for (const auto& s : setupSteps) {
+            if (s.ok() || s.name.rfind("infra ", 0) != 0) continue;
+            std::istringstream lines(s.result.output);
+            for (std::string line; std::getline(lines, line);)
+                if (!ErrorDetection::environmentProblems(checklist, line, language).empty())
+                    setupEnvLines += "[setup " + s.name + "] " + line + "\n";
+        }
+        error_output += setupEnvLines;
+
         std::cout << "\n[RAW ERROR OUTPUT]\n";
         std::cout << error_output << "\n";
 
@@ -689,7 +757,7 @@ int main(int argc, char** argv) {
             for (const auto& env : d.environment) {
                 if (std::find(reportedEnvironment.begin(), reportedEnvironment.end(), env) != reportedEnvironment.end()) continue;
                 reportedEnvironment.push_back(env);
-                std::cout << "[UMGEBUNGSPROBLEM] " << env << ": " << ErrorDetection::environmentHint(env) << "\n";
+                std::cout << "[UMGEBUNGSPROBLEM] " << env << ": " << ErrorDetection::environmentHint(env, error_output) << "\n";
             }
             if (!d.environment.empty() && !d.environmentCaused.empty()) {
                 std::cout << "  Folgefehler ohne Code-Fix-Versuch:";
@@ -698,6 +766,7 @@ int main(int argc, char** argv) {
             }
         };
 
+        int llmAbort = 0;  // exit code when a model call failed for good (see FixResult::abort_code)
         ErrorDetection::Result detection = detectNow(buildFailed, runPtr);
         auto detectedErrors = detection.errors;
 
@@ -773,6 +842,7 @@ int main(int argc, char** argv) {
             }
         }
         // Fix Loop
+        int fixAttempts = 0;         // calls of the fix model in this run (a fact for the final report)
         bool anyFixApplied = false;  // then the final report needs fresh code and debugger output
     if (!detectedErrors.empty()) {
 
@@ -827,7 +897,7 @@ int main(int argc, char** argv) {
             } else {
                 canRunProgram = true;
                 if (parser.isGdbUsed()) {
-                    if (detectedLanguage == "java")        gdbRes = run_jdb(program);
+                    if (detectedLanguage == "java")        gdbRes = run_jdb(compiler.javaCommandPrefix() + ShellQuote::quote(program));
                     else if (detectedLanguage == "python") gdbRes = run_pdb(program);
                     else                                   gdbRes = run_gdb(program, passArgs);
                     gdbPtr = &gdbRes;
@@ -846,19 +916,22 @@ int main(int argc, char** argv) {
                 }
             }
 
-            error_output = freshOutput;  // refresh shared output for next request
+            error_output = freshOutput + setupEnvLines;  // refresh shared output for next request
             detection = detectNow(failedBuild, runPtr);
             reportEnvironment(detection);
             return detection.errors;
         };
 
+        bool envAbort = false;                   // a fix made the environment the cause: stop, no more model calls
+        std::vector<std::string> envSkipped;     // errors not fixed because of the environment (not code bugs)
+        std::set<std::string> envNames;          // the environment problems behind them
         std::vector<std::string> giveUp;  // errors abandoned after MAX_ITER
         auto isGivenUp = [&](const std::string& e) {
             return std::find(giveUp.begin(), giveUp.end(), e) != giveUp.end();
         };
 
         int round = 0;
-        while (round < MAX_ROUNDS) {
+        while (round < MAX_ROUNDS && !llmAbort && !envAbort) {
             // pick the easiest error we have not given up on
             std::string current;
             for (const auto& e : detectedErrors)
@@ -874,10 +947,12 @@ int main(int argc, char** argv) {
                 }
                 std::cout << "Skipping " << current << ": caused by the environment (" << envList << ")\n";
                 fixReport.skipError(current, fixReport.tr(
-                    "Umgebungsproblem (" + envList + "): " + ErrorDetection::environmentHint(detection.environment.front())
+                    "Umgebungsproblem (" + envList + "): " + ErrorDetection::environmentHint(detection.environment.front(), error_output)
                         + " Kein Code-Fix-Versuch.",
                     "Environment problem (" + envList + "): not a code bug, no fix attempt."));
                 giveUp.push_back(current);
+                envSkipped.push_back(current);
+                envNames.insert(detection.environment.begin(), detection.environment.end());
                 continue;
             }
 
@@ -939,10 +1014,32 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Quality gate (spotbugs, checkstyle, ...): the code compiles, the rule check fails. Not a code
+            // bug: no fix attempt, build again without the failed quality tasks.
+            if (current == ErrorDetection::kQualityGate) {
+                const std::string buildOut = compiler.getLastCompileOutput();
+                const std::vector<std::string> tasks = ErrorDetection::qualityTasks(buildOut);
+                std::string names;
+                for (const auto& t : tasks) names += (names.empty() ? "" : ", ") + t;
+                const std::string reportPath = tasks.empty() ? "" : ErrorDetection::qualityReport(buildOut, reportRoot, tasks.front());
+                const std::string note = "quality gate failed: " + names + (reportPath.empty() ? "" : ", Report: " + reportPath);
+                std::cout << note << "\n";
+                fixReport.skipError(current, fixReport.tr(note + ". Kein Code-Fehler, kein Fix-Versuch; Build ohne diese Qualitäts-Tasks wiederholt.",
+                                                          note + ". Not a code bug, no fix attempt; build repeated without these quality tasks."));
+                qualityGates.push_back({{"tasks", tasks}, {"report", reportPath}, {"note", note}});
+                const bool known = tasks.empty() || std::any_of(tasks.begin(), tasks.end(), [&](const std::string& t) { return compiler.isExcluded(t); });
+                compiler.excludeQualityTasks(tasks);
+                if (known) giveUp.push_back(current);  // excluding did not help: no endless loop
+                detectedErrors = redetect();
+                continue;
+            }
+
             round++;
             bool fixed = false;
             const int reportId = fixReport.beginError(current);
+            std::vector<std::string> envNow_;  // environment problems that stopped this error
             std::vector<std::string> history;  // failed attempts for this error, sent with the next request
+            int discarded = 0;                 // proposals for build files that were dropped (no attempt used)
 
             int budget = MAX_ITER;  // an attempt that makes progress earns one more (up to MAX_ATTEMPTS)
             for (int attempt = 1; attempt <= budget; ++attempt) {
@@ -967,13 +1064,38 @@ int main(int argc, char** argv) {
                 fix_req.checklist    = checkListRaw;
                 fix_req.explanation_language = explanationLanguage;
                 fix_req.previous_attempts = history;
+                fix_req.guard_build_files = true;  // WebPipeline/StackPipeline do not use the build-file rule
 
+                ++fixAttempts;
                 FixResult fix_res = fixClient.fix_code(fix_req);
-                if (!fix_res.success) {
+                if (fix_res.abort_code != 0) {
+                    std::cerr << "\n[ABBRUCH] " << fix_res.abort_reason
+                              << "\nDer Fix-Loop wird beendet, es werden keine weiteren Versuche gestartet.\n\n";
+                    fixReport.addAttempt(reportId, attempt, fix_res, "", false, false, {}, {});
+                    llmAbort = fix_res.abort_code;
+                    break;
+                }
+                if (!fix_res.success && !fix_res.build_file_discarded) {
                     fixReport.addAttempt(reportId, attempt, fix_res, "", false, false, {}, {});
                     history.push_back(FixHistory::describeAttempt(attempt, fix_res.file_path, fix_res.explanation.fix,
                         "not applied (" + (fix_res.failure_reason.empty() ? std::string("no usable fix") : fix_res.failure_reason) + ")",
                         ""));
+                    if (fix_res.retry_pointless) {
+                        std::cout << "  -> Fix verworfen, ein neuer Versuch ändert daran nichts. Fix-Loop für " << current << " abgebrochen.\n";
+                        break;
+                    }
+                    continue;
+                }
+
+                // Build / configuration files only when the error output points at exactly that file;
+                // otherwise the proposal is dropped without using up an attempt.
+                if (fix_res.build_file_discarded || !ErrorDetection::buildFileFixAllowed(fix_res.file_path, error_output, current)) {
+                    std::cout << "  -> Fix für Build-/Konfigurationsdatei " << fs::path(fix_res.file_path).filename().string()
+                              << " verworfen: die Fehlermeldung verweist nicht auf diese Datei.\n";
+                    history.push_back(FixHistory::describeAttempt(attempt, fix_res.file_path, fix_res.explanation.fix,
+                        "discarded (build/configuration files may only be changed when the error message points at that file; fix the source code instead)", ""));
+                    if (++discarded > 3) break;
+                    --attempt;
                     continue;
                 }
 
@@ -988,6 +1110,12 @@ int main(int argc, char** argv) {
                     history.push_back(FixHistory::describeAttempt(attempt, fix_res.file_path, fix_res.explanation.fix,
                         std::string("not applied (could not be written: ") + e.what() + ")", ""));
                     continue;
+                }
+                if (changer.previousContent() == fix_res.fixed_code) {
+                    std::cout << "  -> Fix ändert keine Datei. Fix-Loop für " << current << " abgebrochen.\n";
+                    fixReport.addAttempt(reportId, attempt, fix_res, changer.previousContent(), true, false, detectedErrors, {},
+                        "", fixReport.tr("Fix ändert keine Datei, Fix-Loop abgebrochen.", "The fix changes no file, fix loop stopped."));
+                    break;
                 }
                 anyFixApplied = true;
 
@@ -1027,8 +1155,21 @@ int main(int argc, char** argv) {
                 const bool brokeBuild = (!buildFailedBefore && lastBuildFailed)
                     || (detectedLanguage == "python" && pythonSyntaxError(outputAfter) && !pythonSyntaxError(outputBefore));
 
+                // The environment is the cause now (service down, JDK does not fit, ...): the change cannot have
+                // fixed it and more attempts would only burn tokens. Revert and stop.
+                const bool envNow = !gone && detection.environmentCaused.count(current) > 0 && !detection.environment.empty();
+
                 std::string revertDe, revertEn, historyOutcome, stillPresentReason;
-                if (brokeBuild) {
+                if (envNow) {
+                    std::string envList;
+                    for (const auto& env : detection.environment) envList += (envList.empty() ? "" : ", ") + env;
+                    const std::string hint = ErrorDetection::environmentHint(detection.environment.front(), error_output);
+                    revertDe = "Nach dem Fix ist ein Umgebungsproblem die Ursache (" + envList + "): " + hint + " Kein weiterer Fix-Versuch";
+                    revertEn = "After the fix the environment is the cause (" + envList + "): not a code bug, no further fix attempt";
+                    historyOutcome = "the environment is the cause (" + envList + ")";
+                    envAbort = true;
+                    envNow_ = detection.environment;
+                } else if (brokeBuild) {
                     const std::string cats = newCategories();
                     revertDe = "Fix hat den Build gebrochen (" + cats + ")";
                     revertEn = "The fix broke the build (" + cats + ")";
@@ -1099,6 +1240,7 @@ int main(int argc, char** argv) {
                         {"error_output", error_output}
                     }, parser.getJsonOutFile(), pdfName);
                 }
+                if (envAbort) break;
                 if (gone) {
                     std::cout << "  -> fixed. Remaining errors: " << detectedErrors.size() << "\n";
                     fixed = true;
@@ -1108,6 +1250,13 @@ int main(int argc, char** argv) {
             }
 
             fixReport.finishError(reportId, fixed);
+            if (llmAbort) break;
+            if (envAbort) {
+                envSkipped.push_back(current);
+                envNames.insert(envNow_.begin(), envNow_.end());
+                giveUp.push_back(current);
+                break;
+            }
             if (!fixed) {
                 std::cerr << "Could not fix error: " << current << "\n";
                 giveUp.push_back(current);  // prevent infinite retries on same error
@@ -1116,8 +1265,17 @@ int main(int argc, char** argv) {
 
         if (detectedErrors.empty())
             std::cout << "\nAll errors fixed - project builds cleanly.\n";
-        else
-            std::cout << "\nFinished. " << giveUp.size() << " error(s) could not be fixed.\n";
+        else {
+            const size_t codeUnfixed = giveUp.size() - envSkipped.size();
+            if (!envSkipped.empty()) {
+                std::string envList;
+                for (const auto& env : envNames) envList += (envList.empty() ? "" : ", ") + env;
+                std::cout << "\nFinished. Die Umgebung ist die Ursache (" << envList << "), kein Code-Fehler: "
+                          << envSkipped.size() << " Fehler nicht behoben, Umgebung prüfen und erneut ausführen.\n";
+            }
+            if (codeUnfixed > 0 || envSkipped.empty())
+                std::cout << "\nFinished. " << codeUnfixed << " error(s) could not be fixed.\n";
+        }
     }
 
         // The report and the final analysis describe the state AFTER the fixes: the source code
@@ -1164,11 +1322,15 @@ int main(int argc, char** argv) {
             if (withEnv.is_object()) {
                 nlohmann::ordered_json envList = nlohmann::ordered_json::array();
                 for (const auto& env : detection.environment) {
-                    envList.push_back({{"name", env}, {"hint", ErrorDetection::environmentHint(env)}});
+                    envList.push_back({{"name", env}, {"hint", ErrorDetection::environmentHint(env, error_output)}});
                 }
                 withEnv["environment_problems"] = envList;
                 withEnv["environment_caused_errors"] = std::vector<std::string>(
                     detection.environmentCaused.begin(), detection.environmentCaused.end());
+                if (ErrorDetection::testsOnlyNeedDocker(compiler.getLastCompileOutput(), detection.environment)) {
+                    withEnv["build_status"] = "compiled, tests need Docker";
+                    std::cout << "\n[BUILD] kompiliert, Tests brauchen Docker (env_tests_need_docker)\n";
+                }
                 withEnv["environment_note"] =
                     "These errors come from the environment the program ran in (not from the code). "
                     "They were not fixed in code; recommend fixing the environment.";
@@ -1200,6 +1362,8 @@ int main(int argc, char** argv) {
                 final_json["language"] = language;
                 final_json["compile_output"] = compiler.getLastCompileOutput();
                 final_json["fix_report"] = fixReportJson;
+                if (!qualityGates.empty()) final_json["quality_gate"] = qualityGates;
+                final_json["components"] = components;
 
             std::ofstream out(parser.getJsonOutFile());
             out << final_json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -1233,7 +1397,32 @@ int main(int argc, char** argv) {
 
         // OpenAI Debug
         OpenAIClient client;
-        OpenAIResult r = client.debug_report(report);
+        // Environment problem, quality gate or no errors: the analysis says only that. The source code is
+        // not sent, so the model has nothing to search for guessed bugs.
+        std::string analysisInput = report;
+        {
+            std::string scope;
+            const bool envOnly = !detection.environment.empty() && std::all_of(detectedErrors.begin(), detectedErrors.end(),
+                [&](const std::string& e) { return detection.environmentCaused.count(e) > 0; });
+            const std::string envScope = "The result is an environment problem, not a code bug (see environment_problems). "
+                                         "State exactly this and how to fix the environment.";
+            if (detectedErrors.empty() && !qualityGates.empty())
+                scope = "quality_gate_failure: only quality tasks failed, the code compiles (see quality_gate). State exactly this.";
+            else if (detectedErrors.empty() && !detection.environment.empty())
+                scope = envScope + " No code error was detected.";   // "No known errors detected" followed by an env_* case
+            else if (detectedErrors.empty())
+                scope = "No errors remain. State this.";
+            else if (envOnly)
+                scope = envScope;
+            nlohmann::json j = nlohmann::json::parse(report, nullptr, false);
+            if (j.is_object()) j["fix_attempts"] = fixAttempts;
+            if (!scope.empty() && j.is_object()) {
+                j["source_code"] = nullptr;
+                j["analysis_scope"] = scope + " Do not look for further bugs and do not write a Bugs section.";
+            }
+            if (j.is_object()) analysisInput = j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+        }
+        OpenAIResult r = client.debug_report(analysisInput);
 
         if (r.http_status >= 200 && r.http_status < 300) {
             std::cout << "\n===== DEBUG REPORT (OpenAI) =====\n";
@@ -1252,6 +1441,8 @@ int main(int argc, char** argv) {
                     final_json["language"] = language;
                     final_json["compile_output"] = compiler.getLastCompileOutput();
                     final_json["fix_report"] = fixReportJson;
+                    if (!qualityGates.empty()) final_json["quality_gate"] = qualityGates;
+                    final_json["components"] = components;
                     final_json["ai_analysis"] = r.text;  // Markdown-Text vom AI
 
                     std::ofstream out(parser.getJsonOutFile());
@@ -1273,7 +1464,7 @@ int main(int argc, char** argv) {
                     pdfExporter.exportJson(final_json.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace), "", pdfName);
                 }
             }
-            return 0;
+            return llmAbort;
         }
 
         std::cerr << "OpenAI HTTP " << r.http_status << "\n" << r.raw_json << "\n";

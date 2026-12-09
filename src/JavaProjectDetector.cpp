@@ -14,7 +14,9 @@ JavaProjectType JavaProjectDetector::detect(const std::string& projectPath) {
     buildPath = projectPath;
 
     bool hasPom = fs::exists(projectPath + "/pom.xml");
-    bool hasGradle = fs::exists(projectPath + "/build.gradle");
+    const std::string gradleFile = fs::exists(projectPath + "/build.gradle") ? "/build.gradle"
+                                 : fs::exists(projectPath + "/build.gradle.kts") ? "/build.gradle.kts" : "";
+    bool hasGradle = !gradleFile.empty();
 
 
     if (hasPom) {
@@ -32,13 +34,14 @@ JavaProjectType JavaProjectDetector::detect(const std::string& projectPath) {
     }
 
     if (hasGradle) {
-        std::ifstream file(projectPath + "/build.gradle");
+        std::ifstream file(projectPath + gradleFile);
         if (file) {
             std::stringstream buffer;
             buffer << file.rdbuf();
             std::string content = buffer.str();
 
-            if (content.find("spring-boot") != std::string::npos) {
+            if (content.find("spring-boot") != std::string::npos
+                || content.find("org.springframework.boot") != std::string::npos) {
                 return JavaProjectType::SpringBootGradle;
             }
         }
@@ -48,7 +51,7 @@ JavaProjectType JavaProjectDetector::detect(const std::string& projectPath) {
     for (const auto& entry : fs::recursive_directory_iterator(projectPath))
     { if (!entry.is_regular_file()) {
         continue;
-    } if (entry.path().filename() == "build.gradle")
+    } if (entry.path().filename() == "build.gradle" || entry.path().filename() == "build.gradle.kts")
     { buildPath =
 entry.path().parent_path().string();
 

@@ -1,6 +1,8 @@
 #include "Compiler.h"
 #include "ShellQuote.h"
 #include "ProcessRunner.h"
+#include "WebEnvironmentManager.h"
+#include "ErrorDetection.h"
 
 #include <filesystem>
 #include <iostream>
@@ -12,22 +14,28 @@
 
 static std::string detectJavaVersion(const std::string& content) {
 
-    std::regex versionRegex(R"(VERSION_(\d+))");
+    std::regex versionRegex(R"(VERSION_(?:1_)?(\d+))");
     std::smatch match;
 
     if (std::regex_search(content, match, versionRegex)) {
         return match[1];
     }
 
+    std::regex toolchainRegex(R"((?:JavaLanguageVersion\.of|jvmToolchain)\(\s*(\d+))");
+
+    if (std::regex_search(content, match, toolchainRegex)) {
+        return match[1];
+    }
+
     std::regex sourceRegex(
-        R"(sourceCompatibility\s*=\s*['"]?(\d+))");
+        R"(sourceCompatibility\s*=\s*['"]?(?:1\.)?(\d+))");
 
     if (std::regex_search(content, match, sourceRegex)) {
         return match[1];
     }
 
     std::regex mavenRegex(
-        R"(<maven\.compiler\.source>(\d+)</maven\.compiler\.source>)");
+        R"(<(?:java\.version|maven\.compiler\.(?:release|source)|release)>\s*(?:1\.)?(\d+))");
 
     if (std::regex_search(content, match, mavenRegex)) {
         return match[1];
@@ -63,7 +71,7 @@ static std::string detectGradleVersion(const std::string& projectPath) {
                 buffer.str();
 
             std::regex gradleRegex(
-                R"(gradle-(\d+(\.\d+)*)-bin)");
+                R"(gradle-(\d+(\.\d+)*)-(?:bin|all))");
 
             std::smatch match;
 
@@ -84,8 +92,8 @@ static std::string detectGradleVersion(const std::string& projectPath) {
             continue;
         }
 
-        if (entry.path().filename() ==
-            "build.gradle") {
+        if (entry.path().filename() == "build.gradle"
+            || entry.path().filename() == "build.gradle.kts") {
 
             std::ifstream file(entry.path());
 
@@ -197,7 +205,7 @@ static std::string ensureGradleInstalled(
     return executable;
 }
 
-static std::string detectRequiredJavaHome(const std::string& projectPath) {
+static std::string detectRequiredJavaVersion(const std::string& projectPath) {
 
     namespace fs = std::filesystem;
 
@@ -212,6 +220,7 @@ static std::string detectRequiredJavaHome(const std::string& projectPath) {
             entry.path().filename().string();
 
         if (filename != "build.gradle" &&
+            filename != "build.gradle.kts" &&
             filename != "pom.xml") {
 
             continue;
@@ -233,66 +242,11 @@ static std::string detectRequiredJavaHome(const std::string& projectPath) {
 
         if (!version.empty()) {
 
-            return "/usr/lib/jvm/java-"
-                   + version +
-                   "-openjdk-amd64";
+            return version;
         }
          }
 
     return "";
-}
-
-static void ensureJavaInstalled(const std::string& javaHome,
-                                const std::string& version) {
-
-    if (javaHome.empty()) {
-        return;
-    }
-
-    if (std::filesystem::exists(javaHome)) {
-
-        std::cout << "Java " << version
-                  << " already installed\n";
-
-        return;
-    }
-
-    std::cout << "Installing Java "
-              << version << "...\n";
-
-    std::string installCmd;
-
-    if (version == "17") {
-
-        installCmd =
-            "sudo -n apt update && "
-            "sudo -n apt install -y openjdk-17-jdk";
-
-    }
-    else if (version == "11") {
-
-        installCmd =
-            "sudo -n apt update && "
-            "sudo -n apt install -y openjdk-11-jdk";
-
-    }
-    else if (version == "8") {
-
-        installCmd =
-            "sudo -n apt update && "
-            "sudo -n apt install -y openjdk-8-jdk";
-    }
-
-    else if (version == "21") {
-        installCmd =
-            "sudo -n apt update && "
-            "sudo -n apt install -y openjdk-21-jdk";
-    }
-
-    std::cout << "Running install command:\n"
-              << installCmd << "\n";
-
-    if (system(installCmd.c_str()) != 0) {}  // Ergebnis bewusst ignoriert
 }
 
 std::string Compiler::compileIfNeeded(const std::string& targetPath) {
@@ -406,7 +360,7 @@ std::string Compiler::compileJava(const std::vector<std::string>& sources) {
     std::string outDir = "/tmp/buggy_java_classes_" + std::to_string(getpid());
     fs::create_directories(outDir);
 
-    std::string cmd = "javac -g -d " + ShellQuote::quote(outDir);
+    std::string cmd = javaCommandPrefix() + "javac -g -d " + ShellQuote::quote(outDir);
 
     for (const auto& src : sources) {
         std::string ext = fs::path(src).extension().string();
@@ -478,7 +432,7 @@ std::string Compiler::compileJava(const std::vector<std::string>& sources) {
     std::ofstream script(runScript);
 
     script << "#!/bin/sh\n";
-    script << "java -cp " << ShellQuote::quote(outDir) << " " << mainClass << " \"$@\"\n";
+    script << WebEnvironmentManager::javaEnvFor(javaHome_) << "java -cp " << ShellQuote::quote(outDir) << " " << mainClass << " \"$@\"\n";
     script.close();
 
     fs::permissions(runScript,fs::perms::owner_exec | fs::perms::owner_read | fs::perms::owner_write,fs::perm_options::add);
@@ -486,36 +440,67 @@ std::string Compiler::compileJava(const std::vector<std::string>& sources) {
     return runScript;
 }
 
+// Erstes *.jar in dir, "" wenn keins da ist
+static std::string findJar(const std::string& dir) {
+    std::string jar = run_capture("ls " + ShellQuote::quote(dir) + "/*.jar 2>/dev/null | head -n 1").output;
+    jar.erase(std::remove(jar.begin(), jar.end(), '\n'), jar.end());
+    return jar;
+}
+
+// Ergebnis eines schon gelaufenen Builds (Komponenten-Setup) übernehmen statt neu zu bauen
+std::string Compiler::useBuildResult(const std::string& output, bool ok, const std::string& projectPath, bool maven) {
+    lastCompileOutput = output;
+    // the component setup built with the project JDK: run with it as well (jdkHome is cached, no second install)
+    std::string version = detectRequiredJavaVersion(projectPath);
+    if (!maven) {
+        const bool hasWrapper = std::filesystem::exists(projectPath + "/gradlew")
+                             && std::filesystem::exists(projectPath + "/gradle/wrapper/gradle-wrapper.jar");
+        if (!hasWrapper || version.empty()) version = getCompatibleJavaVersion(detectGradleVersion(projectPath));
+    }
+    javaHome_ = WebEnvironmentManager::jdkHome(WebEnvironmentManager::normalizeJdkVersion(version));
+    return ok ? findJar(projectPath + (maven ? "/target" : "/build/libs")) : "";
+}
+
+std::string Compiler::javaCommandPrefix() const {
+    if (javaHome_.empty()) return "";
+    return "env JAVA_HOME=" + ShellQuote::quote(javaHome_) + " PATH=" + ShellQuote::quote(javaHome_ + "/bin") + ":\"$PATH\" ";
+}
+
+void Compiler::excludeQualityTasks(const std::vector<std::string>& tasks) {
+    for (const auto& t : tasks) if (!isExcluded(t)) excludedQualityTasks.push_back(t);
+}
+
+bool Compiler::isExcluded(const std::string& task) const {
+    return std::find(excludedQualityTasks.begin(), excludedQualityTasks.end(), task) != excludedQualityTasks.end();
+}
+
 std::string Compiler::compileMaven(const std::string& projectPath) {
 
-    std::string javaHome = detectRequiredJavaHome(projectPath);
-
-    if (javaHome.find("17") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "17");
-
+    // Immer das vom Projekt verlangte JDK, nie das System-Java
+    const std::string javaVersion = WebEnvironmentManager::normalizeJdkVersion(detectRequiredJavaVersion(projectPath));
+    const std::string javaHome = WebEnvironmentManager::jdkHome(javaVersion);
+    if (javaHome.empty()) {
+        lastCompileOutput = WebEnvironmentManager::jdkMissing(javaVersion);
+        std::cout << lastCompileOutput;
+        return "";
     }
-    else if (javaHome.find("11") != std::string::npos) {
+    const std::string javaEnv = WebEnvironmentManager::javaEnvFor(javaHome);
+    javaHome_ = javaHome;
 
-        ensureJavaInstalled(javaHome, "11");
-
+    std::string mvn = "mvn";
+    if (std::filesystem::exists(projectPath + "/mvnw")) {
+        mvn = "chmod +x mvnw && ./mvnw";
+    } else if (!WebEnvironmentManager::commandExists("mvn")) {
+        WebEnvironmentManager::aptInstall({"maven"});
     }
-    else if (javaHome.find("8") != std::string::npos) {
 
-        ensureJavaInstalled(javaHome, "8");
-    }
-
-    std::string javaEnv;
-    if (!javaHome.empty() && std::filesystem::exists(javaHome)) {
-        javaEnv =
-            "export JAVA_HOME=" + javaHome +
-            " && export PATH=$JAVA_HOME/bin:$PATH && ";
-    }
+    std::string skips;
+    for (const auto& t : excludedQualityTasks) skips += " -D" + ErrorDetection::mavenSkipProperty(t) + "=true";
 
     std::string cmd =
     "cd " + ShellQuote::quote(projectPath) +
     " && " + javaEnv +
-    "mvn clean install -DskipTests=false 2>&1";
+    mvn + " clean install -DskipTests=false" + skips + " 2>&1";
 
 
     std::cout << "Executing Maven build:\n" << cmd << "\n\n";
@@ -529,94 +514,59 @@ std::string Compiler::compileMaven(const std::string& projectPath) {
         return "";
     }
 
-    std::string findJarCmd =
-        "ls " + ShellQuote::quote(projectPath + "/target") +
-        "/*.jar 2>/dev/null | head -n 1";
-
-    RunResult jarRes = run_capture(findJarCmd);
-
-    std::string jarPath = jarRes.output;
-
-    jarPath.erase(
-        std::remove(jarPath.begin(), jarPath.end(), '\n'),
-        jarPath.end()
-    );
-
-    if (jarPath.empty()) {
-        std::cout << "Maven build succeeded, but no JAR file was found.\n";
-        return "";
-    }
-
+    std::string jarPath = findJar(projectPath + "/target");
+    if (jarPath.empty()) std::cout << "Maven build succeeded, but no JAR file was found.\n";
     return jarPath;
 }
 
 std::string Compiler::compileGradle(const std::string& projectPath) {
     std::string cmd;
 
-    std::string javaHome = detectRequiredJavaHome(projectPath);
+    // The wrapper brings its own Gradle (same as the component setup): no Gradle download.
+    // The JDK is always the one the build file asks for (or the one the Gradle version needs), never the system JDK.
+    const bool hasWrapper = std::filesystem::exists(projectPath + "/gradlew")
+                         && std::filesystem::exists(projectPath + "/gradle/wrapper/gradle-wrapper.jar");
 
     std::string gradleVersion = detectGradleVersion(projectPath);
+    std::string gradleExecutable = "gradle";
+    std::string javaVersion = detectRequiredJavaVersion(projectPath);
 
-    std::string compatibleJava =
-    getCompatibleJavaVersion(
-        gradleVersion);
+    if (!hasWrapper) {
+        javaVersion = getCompatibleJavaVersion(gradleVersion);
 
-    javaHome =
-        "/usr/lib/jvm/java-" +
-        compatibleJava +
-        "-openjdk-amd64";
+        std::cout
+            << "Using compatible Java "
+            << javaVersion
+            << " for Gradle "
+            << gradleVersion
+            << "\n";
 
-    ensureJavaInstalled(
-        javaHome,
-        compatibleJava
-    );
+        gradleExecutable = ensureGradleInstalled(gradleVersion);
 
-    std::cout
-        << "Using compatible Java "
-        << compatibleJava
-        << " for Gradle "
-        << gradleVersion
-        << "\n";
-
-    std::string gradleExecutable =ensureGradleInstalled(gradleVersion);
-
-    std::cout << "Using Gradle version: "
-              << gradleVersion
-              << "\n";
-
-
-    if (javaHome.find("17") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "17");
-
-    }
-    else if (javaHome.find("11") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "11");
-
-    }
-    else if (javaHome.find("8") != std::string::npos) {
-
-        ensureJavaInstalled(javaHome, "8");
+        std::cout << "Using Gradle version: "
+                  << gradleVersion
+                  << "\n";
+    } else if (javaVersion.empty()) {
+        javaVersion = getCompatibleJavaVersion(gradleVersion);
     }
 
-    std::string javaEnv;
-    if (!javaHome.empty() && std::filesystem::exists(javaHome)) {
-        javaEnv =
-            "export JAVA_HOME=" + javaHome +
-            " && export PATH=$JAVA_HOME/bin:$PATH && ";
+    javaVersion = WebEnvironmentManager::normalizeJdkVersion(javaVersion);
+    const std::string javaHome = WebEnvironmentManager::jdkHome(javaVersion);
+    if (javaHome.empty()) {
+        lastCompileOutput = WebEnvironmentManager::jdkMissing(javaVersion);
+        std::cout << lastCompileOutput;
+        return "";
     }
+    const std::string javaEnv = WebEnvironmentManager::javaEnvFor(javaHome);
+    javaHome_ = javaHome;
+    std::string excludes;
+    for (const auto& t : excludedQualityTasks) excludes += " -x " + ShellQuote::quote(t);
+    // a daemon started with another JDK must not be reused
+    const std::string gradleArgs = " build --stacktrace" + excludes + " -Dorg.gradle.java.home=" + ShellQuote::quote(javaHome) + " 2>&1";
 
-    if (std::filesystem::exists(projectPath + "/gradlew")) {
-        cmd = "cd " + ShellQuote::quote(projectPath) +
-              " && " + javaEnv +
-              "chmod +x gradlew && ./gradlew build --stacktrace 2>&1";
-    } else {
-        cmd = "cd " + ShellQuote::quote(projectPath) +
-              " && " + javaEnv +
-                  gradleExecutable +
-     " build --stacktrace 2>&1";
-    }
+    const std::string gradle = hasWrapper ? "./gradlew" : gradleExecutable;
+    cmd = "cd " + ShellQuote::quote(projectPath) + " && " + javaEnv + (hasWrapper ? "chmod +x gradlew && " : "") +
+          gradle + " --stop >/dev/null 2>&1; " + gradle + gradleArgs;
 
     std::cout << "Executing Gradle build:\n" << cmd << "\n\n";
 
@@ -628,23 +578,7 @@ std::string Compiler::compileGradle(const std::string& projectPath) {
         return "";
     }
 
-    std::string findJarCmd =
-        "ls " + ShellQuote::quote(projectPath + "/build/libs") +
-        "/*.jar 2>/dev/null | head -n 1";
-
-    RunResult jarRes = run_capture(findJarCmd);
-
-    std::string jarPath = jarRes.output;
-
-    jarPath.erase(
-        std::remove(jarPath.begin(), jarPath.end(), '\n'),
-        jarPath.end()
-    );
-
-    if (jarPath.empty()) {
-        std::cout << "Gradle build succeeded, but no JAR file was found.\n";
-        return "";
-    }
-
+    std::string jarPath = findJar(projectPath + "/build/libs");
+    if (jarPath.empty()) std::cout << "Gradle build succeeded, but no JAR file was found.\n";
     return jarPath;
 }

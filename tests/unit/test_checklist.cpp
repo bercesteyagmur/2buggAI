@@ -3,6 +3,7 @@
 
 #include "ChecklistReader.h"
 #include "ErrorCollector.h"
+#include "ErrorDetection.h"
 #include "ErrorMatcher.h"
 #include "WebPipeline.h"
 
@@ -130,4 +131,58 @@ TEST_CASE("checklist: Java JAR without Main-Class and missing runtime dependenci
     CHECK(!contains(ok, "class_not_found"));
     CHECK(!contains(ok, "jdbc_driver_missing"));
     CHECK(!contains(ok, "uncaught_exception_main"));
+}
+
+TEST_CASE("checklist: Kotlin compiler errors are classified in the Java flow") {
+    const std::string out =
+        "e: file:///p/Main.kt:4:22 Type mismatch: inferred type is String but Int was expected\n"
+        "e: file:///p/Main.kt:6:5 Unresolved reference: foo\n"
+        "e: file:///p/Main.kt:8:5 None of the following candidates is applicable:\n";
+    const auto errors = match(out, "java");   // Kotlin projects run as language "java"
+    CHECK(contains(errors, "kotlin_type_mismatch"));
+    CHECK(contains(errors, "kotlin_unresolved_reference"));
+    CHECK(contains(errors, "kotlin_no_applicable_candidate"));
+    CHECK(contains(match("e: file:///p/Main.kt:4:22 Initializer type mismatch: expected 'kotlin.Int', actual 'kotlin.String'.", "java"),
+                   "kotlin_type_mismatch"));
+    CHECK(!contains(match(out, "python"), "kotlin_type_mismatch"));
+}
+
+TEST_CASE("checklist: Java incompatible types") {
+    CHECK(contains(match("Main.java:5: error: incompatible types: String cannot be converted to int", "java"), "incompatible_types_java"));
+    CHECK(contains(match("error: incompatible types: possible lossy conversion from double to int", "java"), "incompatible_types_java"));
+}
+
+TEST_CASE("checklist: Angular build errors") {
+    CHECK(contains(match("src/app/a.component.html:3:5 - error NG8001: 'app-foo' is not a known element:", "typescript"), "ng_template_error"));
+    CHECK(contains(match("Can't bind to 'ngModel' since it isn't a known property of 'input'.", "typescript"), "ng_template_error"));
+    CHECK(contains(match("\xE2\x9C\x98 [ERROR] Application bundle generation failed. [1.2 seconds]", "typescript"), "ng_build_failed"));
+    CHECK(!contains(match("NG8001", "python"), "ng_template_error"));
+}
+
+TEST_CASE("checklist: Node module not found") {
+    CHECK(contains(match("Error: Cannot find module 'express'\nRequire stack:\n- /app/index.js\n  code: 'MODULE_NOT_FOUND'", "javascript"),
+                   "js_module_not_found"));
+    CHECK(contains(match("npm error code ERESOLVE\nnpm error ERESOLVE could not resolve", "javascript"), "npm_dependency_conflict"));
+}
+
+TEST_CASE("checklist: PostgreSQL errors in any language (Spring startup, psql)") {
+    CHECK(contains(match("org.postgresql.util.PSQLException: ERROR: relation \"users\" does not exist", "java"), "pg_object_not_found"));
+    CHECK(contains(match("ERROR:  column \"fullname\" does not exist", "sql"), "pg_object_not_found"));
+    CHECK(contains(match("SQL Error: 0, SQLState: 42P01", "java"), "pg_object_not_found"));
+    CHECK(!contains(match("ERROR: relation \"users\" already exists", "java"), "pg_object_not_found"));
+    CHECK(contains(match("ERROR: syntax error at or near \"TABEL\"", "java"), "pg_syntax_error"));
+    // an environment problem (no code fix), found by ErrorDetection and not by the matcher
+    ChecklistReader reader;
+    CHECK(contains(ErrorDetection::environmentProblems(reader.load(), "FATAL: password authentication failed for user \"app\"", "java"),
+                   "env_db_authentication"));
+}
+
+TEST_CASE("checklist: Flyway and Liquibase migrations") {
+    CHECK(contains(match("org.flywaydb.core.api.exception.FlywayValidateException: Validate failed: Migrations have failed validation\n"
+                         "Migration checksum mismatch for migration version 2", "java"), "flyway_checksum_mismatch"));
+    CHECK(contains(match("org.flywaydb.core.internal.command.DbMigrate$FlywayMigrateException: Migration V2__orders.sql failed", "java"),
+                   "flyway_migration_failed"));
+    CHECK(contains(match("Caused by: liquibase.exception.ValidationFailedException: Validation Failed:", "java"), "liquibase_validation_failed"));
+    CHECK(contains(match("liquibase.exception.MigrationFailedException: Migration failed for changeset db/changelog.xml::1::me", "java"),
+                   "liquibase_migration_failed"));
 }

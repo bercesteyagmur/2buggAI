@@ -105,6 +105,7 @@ void RunReport::begin(const std::string& targetPath, const std::string& fixDescr
 void RunReport::setPipeline(const std::string& pipeline) noexcept { pipeline_ = pipeline; }
 void RunReport::setMode(const std::string& mode) noexcept { mode_ = mode; }
 void RunReport::setStack(const json& stack) noexcept { REPORT_GUARD("setStack", { stack_ = stack; }) }
+void RunReport::setComponents(const json& components) noexcept { REPORT_GUARD("setComponents", { components_ = components; }) }
 void RunReport::setAiReview(const json& info) noexcept { REPORT_GUARD("setAiReview", { aiReview_ = info; }) }
 void RunReport::setFixReport(const json& fixReport) noexcept { REPORT_GUARD("setFixReport", { fixReport_ = fixReport; }) }
 void RunReport::setAiAnalysis(const std::string& text) noexcept { REPORT_GUARD("setAiAnalysis", { aiAnalysis_ = text; }) }
@@ -219,6 +220,7 @@ json RunReport::toJson() const {
     };
     if (!fixReport_.is_null()) out["fix_report"] = fixReport_;
     if (!aiAnalysis_.empty()) out["ai_analysis"] = aiAnalysis_;
+    if (!components_.is_null()) out["components"] = components_;
     if (!legacy_.is_null()) out["legacy"] = legacy_;
     return out;
 }

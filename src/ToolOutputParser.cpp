@@ -186,13 +186,38 @@ std::vector<CodeError> ToolOutputParser::parseLint(const std::string& output) {
 //
 //   src/format.ts(4,18): error TS2339: Property 'name' does not exist on type 'User'.   (--pretty false)
 //   src/format.ts:4:18 - error TS2339: Property 'name' does not exist on type 'User'.   (--pretty)
+//
+// Angular CLI (ng build) prints the same lines, with an "Error: " prefix, NG codes for templates
+// and colour codes; the esbuild based builders (Angular 17+, vite) put the location below:
+//   Error: src/app/app.component.ts:12:5 - error TS2322: Type 'string' is not assignable to type 'number'.
+//   src/app/app.component.html:3:5 - error NG8001: 'app-foo' is not a known element:
+//   ✘ [ERROR] TS2322: Type 'string' is not assignable to type 'number'. [plugin angular-compiler]
+//
+//       src/app/app.component.ts:12:4:
 std::vector<CodeError> ToolOutputParser::parseTsc(const std::string& output) {
-    static const std::regex plainRe(R"re(^(\S.*?)\((\d+),(\d+)\): (error|warning) (TS\d+: .*)$)re");
-    static const std::regex prettyRe(R"re(^(\S.*?):(\d+):(\d+) - (error|warning) (TS\d+: .*)$)re");
+    static const std::regex plainRe(R"re(^(?:Error: )?(\S.*?)\((\d+),(\d+)\): (error|warning) ((?:TS|NG)\d+: .*)$)re");
+    static const std::regex prettyRe(R"re(^(?:Error: )?(\S.*?):(\d+):(\d+) - (error|warning) ((?:TS|NG)\d+: .*)$)re");
+    static const std::regex esbuildRe(R"re(^\s*✘ \[ERROR\] (.*?)(?: \[plugin [^\]]*\])?\s*$)re");
+    static const std::regex whereRe(R"re(^\s+(\S.*?):(\d+):(\d+):\s*$)re");
+    static const std::regex ansi("\x1B\\[[0-9;]*[A-Za-z]");
 
     std::vector<CodeError> errors;
-    for (const auto& line : splitLines(output)) {
+    std::string pending;      // esbuild message waiting for its location line
+    int waited = 0;
+    for (auto line : splitLines(output)) {
+        line = std::regex_replace(line, ansi, "");
         std::smatch m;
+        if (std::regex_match(line, m, esbuildRe)) {
+            pending = m[1].str();
+            waited = 0;
+            continue;
+        }
+        if (!pending.empty() && std::regex_match(line, m, whereRe)) {
+            errors.push_back(makeError(m[1].str(), toInt(m[2].str()), toInt(m[3].str()), "error " + pending));
+            pending.clear();
+            continue;
+        }
+        if (!pending.empty() && ++waited > 6) pending.clear();
         if (!std::regex_match(line, m, plainRe) && !std::regex_match(line, m, prettyRe)) continue;
         // keep "error TS2339: ..." in the message: the checklist matches on the TS code
         errors.push_back(makeError(m[1].str(), toInt(m[2].str()), toInt(m[3].str()),
@@ -302,18 +327,58 @@ std::vector<CodeError> ToolOutputParser::parseJest(const std::string& output) {
 }
 
 // ---------------------------------------------------------------------------
-// SQL dry run (StackToolchain) and alembic
+// Kotlin compiler (Gradle compileKotlin, kotlinc)
 // ---------------------------------------------------------------------------
 //
-//   db/002_orders.sql:2: error: near "TABEL": syntax error
-std::vector<CodeError> ToolOutputParser::parseSql(const std::string& output) {
-    static const std::regex lineRe(R"re(^(\S.*?\.sql):(\d+): (error|warning): (.*)$)re");
+//   e: file:///proj/src/main/kotlin/Main.kt:5:27 Type mismatch: inferred type is String but Int was expected   (K2)
+//   e: /proj/src/main/kotlin/Main.kt: (5, 27): Type mismatch: ...                                              (older)
+//   w: file:///proj/src/main/kotlin/Main.kt:3:9 Variable 'x' is never used
+std::vector<CodeError> ToolOutputParser::parseKotlin(const std::string& output) {
+    static const std::regex urlRe(R"re(^([ew]): (?:file://)?(\S.*?\.kts?):(\d+):(\d+):? (.+)$)re");
+    static const std::regex oldRe(R"re(^([ew]): (?:file://)?(\S.*?\.kts?): \((\d+), (\d+)\): (.+)$)re");
 
     std::vector<CodeError> errors;
     for (const auto& line : splitLines(output)) {
         std::smatch m;
+        if (!std::regex_match(line, m, urlRe) && !std::regex_match(line, m, oldRe)) continue;
+        errors.push_back(makeError(m[2].str(), toInt(m[3].str()), toInt(m[4].str()), m[5].str(),
+                                   m[1].str() == "w" ? "warning" : "error"));
+    }
+    return errors;
+}
+
+// ---------------------------------------------------------------------------
+// SQL dry run (StackToolchain) and alembic
+// ---------------------------------------------------------------------------
+//
+//   db/002_orders.sql:2: error: near "TABEL": syntax error
+//   psql:db/002_orders.sql:2: ERROR:  syntax error at or near "TABEL"                (psql -f)
+//   Message    : ERROR: relation "orders" does not exist                              (Flyway: Message,
+//   Location   : db/migration/V2__orders.sql (/abs/path/V2__orders.sql)                Location and Line
+//   Line       : 3                                                                     of a failed migration)
+std::vector<CodeError> ToolOutputParser::parseSql(const std::string& output) {
+    static const std::regex lineRe(R"re(^(?:psql:)?(\S.*?\.sql):(\d+): (error|warning|ERROR|WARNING): +(.*)$)re");
+    static const std::regex messageRe(R"re(^Message\s*:\s*(.+)$)re");
+    static const std::regex locationRe(R"re(^Location\s*:\s*(\S+\.sql)(?: \((.+)\))?\s*$)re");
+    static const std::regex lineNoRe(R"re(^Line\s*:\s*(\d+)\s*$)re");
+
+    std::vector<CodeError> errors;
+    std::string flywayMessage, flywayFile;
+    for (const auto& line : splitLines(output)) {
+        std::smatch m;
         if (std::regex_match(line, m, lineRe)) {
-            errors.push_back(makeError(m[1].str(), toInt(m[2].str()), 0, m[4].str(), m[3].str()));
+            std::string severity = m[3].str();
+            std::transform(severity.begin(), severity.end(), severity.begin(), [](unsigned char c) { return std::tolower(c); });
+            errors.push_back(makeError(m[1].str(), toInt(m[2].str()), 0, m[4].str(), severity));
+        } else if (std::regex_match(line, m, messageRe)) {
+            flywayMessage = m[1].str();
+            flywayFile.clear();
+        } else if (!flywayMessage.empty() && std::regex_match(line, m, locationRe)) {
+            flywayFile = m[2].matched ? m[2].str() : m[1].str();
+        } else if (!flywayFile.empty() && std::regex_match(line, m, lineNoRe)) {
+            errors.push_back(makeError(flywayFile, toInt(m[1].str()), 0, flywayMessage));
+            flywayMessage.clear();
+            flywayFile.clear();
         }
     }
     // alembic reports failing migrations as Python tracebacks
@@ -356,6 +421,7 @@ std::vector<CodeError> ToolOutputParser::parseGeneric(const std::string& output)
     std::vector<CodeError> errors = parsePython(output);
     for (auto& e : parseTsc(output)) errors.push_back(e);
     for (auto& e : parseSql(output)) errors.push_back(e);
+    for (auto& e : parseKotlin(output)) errors.push_back(e);
     if (errors.empty()) errors = parseLint(output);
     return errors;
 }

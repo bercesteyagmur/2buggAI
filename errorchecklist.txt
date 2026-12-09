@@ -53,15 +53,35 @@ java | uncaught_exception_main | detect_from_output | Exception in thread "main"
 # error code and no other category matched.
 general | unrecognized_build_failure | ai_presume | -
 general | unrecognized_runtime_failure | ai_presume | -
+# Set by ErrorDetection when only quality tasks (spotbugs*, checkstyle*, pmd*, spotlessCheck, sonar*, jacoco*Verification) failed: no fix attempt, build repeated without them
+general | quality_gate_failure | ai_presume | -
 
 # ---------------- ENVIRONMENT ----------------
 # detection_type "environment": a problem of the machine the program runs on, not of the code.
 # Errors that only show up next to one of these are not fixed in code (see ErrorDetection).
 general | env_service_unreachable | environment | Connection refused, ECONNREFUSED, could not connect to server, postmaster is accepting, Communications link failure, Can't connect to MySQL server
 general | env_db_authentication | environment | password authentication failed, Access denied for user
-general | env_port_in_use | environment | Address already in use, EADDRINUSE
+general | env_port_in_use | environment | Address already in use, EADDRINUSE, was already in use, port is already allocated
+general | env_docker_not_running | environment | Cannot connect to the Docker daemon, Is the docker daemon running
 general | env_unknown_host | environment | UnknownHostException, Name or service not known, Temporary failure in name resolution, getaddrinfo ENOTFOUND, Could not resolve host
 general | env_command_not_found | environment | command not found
+general | env_jdk_missing | environment | env_jdk_missing:
+# Only together with "docker" in the output (ErrorDetection): Testcontainers tests without a Docker daemon; the code compiles
+general | env_tests_need_docker | environment | DockerClientProviderStrategy, Could not find a valid Docker environment, initializationError
+# Only with Gradle/Groovy/ClassReader in the output, or for UnsupportedClassVersionError (ErrorDetection): build tool or program runs on a JDK that does not fit
+general | env_jdk_incompatible | environment | Unsupported class file major version, Unsupported Java, invalid source release, UnsupportedClassVersionError, has been compiled by a more recent version of the Java Runtime
+
+# ---------------- Kotlin ----------------
+# Kotlin runs in the Java flow (language "java"); these entries apply to it as well.
+# Compiler lines look like "e: file:///proj/src/Main.kt:12:5 Unresolved reference: foo" (K2) or
+# "e: /proj/src/Main.kt: (12, 5): Type mismatch: ..." (older versions).
+kotlin | kotlin_unresolved_reference | detect_from_output | Unresolved reference
+kotlin | kotlin_type_mismatch | detect_from_output | Type mismatch, Initializer type mismatch, Return type mismatch, Assignment type mismatch, Argument type mismatch
+kotlin | kotlin_no_applicable_candidate | detect_from_output | None of the following candidates is applicable, No value passed for parameter, Too many arguments for
+kotlin | kotlin_null_safety | detect_from_output | Only safe (?.) or non-null asserted (!!.) calls are allowed, Smart cast to, Null can not be a value of a non-null type, Null cannot be a value of a non-null type
+kotlin | kotlin_val_reassign | detect_from_output | Val cannot be reassigned
+kotlin | kotlin_missing_return | detect_from_output | A 'return' expression required in a function with a block body
+kotlin | kotlin_when_not_exhaustive | detect_from_output | 'when' expression must be exhaustive
 
 # ---------------- C ----------------
 c | implicit_declaration | detect_from_output | implicit declaration
@@ -99,12 +119,6 @@ python | unicode_error | detect_from_output | UnicodeDecodeError, UnicodeEncodeE
 general | null_pointer | detect_from_output | null_pointer
 
 general | invalid_type_cast | detect_from_output | invalid_type_cast
-
-general | `null_pointer` | detect_from_output | `null_pointer`
-
-general | `type_confusion` | detect_from_output | `type_confusion`
-
-general | `resource_leak` | detect_from_output | `resource_leak`
 
 general | type_confusion | detect_from_output | type_confusion
 
@@ -148,44 +162,6 @@ general | out_of_bounds | detect_from_output | out_of_bounds
 
 general | undefined_variable | detect_from_output | undefined_variable
 
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | undefined_variable | detect_from_output | undefined_variable
-
-general | `optional_no_such_element` | detect_from_output | `optional_no_such_element`
-
-general | `optional_no_such_element` | detect_from_output | `optional_no_such_element`
-
-general | `optional_no_such_element` | detect_from_output | `optional_no_such_element`
-
-general | `incorrect_logic` | detect_from_output | `incorrect_logic`
-
-general | `dependency_injection_misuse` | detect_from_output | `dependency_injection_misuse`
-
 general | build_configuration | detect_from_output | build_configuration
 
 general | permissions | ai_presume | -
@@ -214,33 +190,11 @@ java | incorrect_file_path_usage | detect_from_output | incorrect_file_path_usag
 
 java | uninitialized_variable | detect_from_output | uninitialized_variable
 
-java | logic_error, infinite_loop_risk | detect_from_output | logic_error, infinite_loop_risk
-
-java | logic_error, infinite_loop_risk | detect_from_output | logic_error, infinite_loop_risk
-
-java | logic_error, infinite_loop_risk | detect_from_output | logic_error, infinite_loop_risk
-
 general | permission_denied | detect_from_output | permission_denied
 
 java | syntax_error (missing_semicolon) | detect_from_output | syntax_error (missing_semicolon)
 
-java | sql_syntax_error | detect_from_output | sql_syntax_error
-
-python | type_mismatch, logic_error | detect_from_output | type_mismatch, logic_error
-
-python | off_by_one, logic_error | detect_from_output | off_by_one, logic_error
-
 java | race_condition | detect_from_output | race_condition
-
-java | race_condition | detect_from_output | race_condition
-
-java | incorrect_constructor | detect_from_output | incorrect_constructor
-
-java | incorrect_constructor | detect_from_output | incorrect_constructor
-
-java | incorrect_constructor | detect_from_output | incorrect_constructor
-
-java | incorrect_constructor | detect_from_output | incorrect_constructor
 
 java | incorrect_constructor | detect_from_output | incorrect_constructor
 
@@ -351,7 +305,31 @@ java | jdbc_driver_not_loaded | detect_from_output | jdbc_driver_not_loaded
 
 java | missing_driver_registration | detect_from_output | missing_driver_registration
 
-java | environment_service_unreachable | detect_from_output | environment_service_unreachable
+java | test_hang | detect_from_output | test_hang
+
+java | type_mismatch | detect_from_output | type_mismatch
+
+java | naming_inconsistency | detect_from_output | naming_inconsistency
+
+java | invalid_query_method | detect_from_output | invalid_query_method
+
+java | bean_property_mismatch | detect_from_output | bean_property_mismatch
+
+java | invalid_property_path | detect_from_output | invalid_property_path
+
+java | invalid_mapping | detect_from_output | invalid_mapping
+
+# ---------------- TypeScript / Angular / npm / PostgreSQL / Flyway / Liquibase gaps ----------------
+java | incompatible_types_java | detect_from_output | incompatible types, possible lossy conversion
+typescript | ng_template_error | detect_from_output | NG8001, NG8002, NG8003, NG8004, NG8007, NG8008, NG8009, is not a known element, Can't bind to
+typescript | ng_build_failed | detect_from_output | Application bundle generation failed, Browser application bundle generation failed
+javascript | js_module_not_found | detect_from_output | MODULE_NOT_FOUND, Require stack:
+general | pg_object_not_found | detect_from_output | 42P01, 42703, " does not exist
+general | pg_syntax_error | detect_from_output | syntax error at or near
+general | flyway_checksum_mismatch | detect_from_output | Migration checksum mismatch
+general | flyway_migration_failed | detect_from_output | FlywayMigrateException, Detected failed migration
+general | liquibase_validation_failed | detect_from_output | liquibase.exception.ValidationFailedException
+general | liquibase_migration_failed | detect_from_output | liquibase.exception.MigrationFailedException, Migration failed for changeset
 
 python | package_installation_failure | detect_from_output | package_installation_failure
 

@@ -144,6 +144,8 @@ def history_fix(user_prompt, n):
 # detect_env:  Dienst nicht erreichbar -> darf gar nicht erst angefragt werden
 DETECT_FIXES = {
     "detect_exit": [("Main.java", "        System.exit(3);\n", "")],
+    # tests/fixtures/kotlin_sample: Kotlin type error in Main.kt
+    "kotlin": [("Main.kt", 'val count: Int = "three"', "val count: Int = 3")],
     "detect_gdb": [("crash.c", "    int *p = NULL;\n", "    /* p is set below */\n    int *p = NULL;\n"),
                    ("crash.c", "    int *p = NULL;\n", "    int v = 0;\n    int *p = &v;\n")],
     # Python project with two wrong results; one attempt of every kind, in this order:
@@ -163,6 +165,15 @@ def replace_fix(user_prompt, name, old, new):
                                "success": True, "is_confident": True})
     return json.dumps({"file_path": "", "fixed_code": "", "new_errors": [],
                        "success": False, "is_confident": False})
+
+
+def buildfile_fix(user_prompt, n):
+    """Szenario "buildfile": Versuch 1 will build.gradle.kts umschreiben (muss verworfen werden), danach der echte Fix."""
+    if n == 1:
+        path = [p for p, _ in request_files(user_prompt) if p.endswith("/build.gradle.kts")][0]
+        return json.dumps({"file_path": path, "fixed_code": "plugins {}\n", "new_errors": [],
+                           "success": True, "is_confident": True, "fix_explanation": "Plugins entfernen"})
+    return replace_fix(user_prompt, "Main.kt", 'val count: Int = "three"', "val count: Int = 3")
 
 
 def error_name(user_prompt):
@@ -210,6 +221,8 @@ def answer(scenario, role, n, user_prompt):
         return 200, chat_response("## Summary\nMissing semicolon.\n\n## Severity\nlow\n")
 
     if role == "debugger":
+        if scenario == "auth401":
+            return 401, {"error": {"message": "Incorrect API key provided: fake-gemini-key-AAAA", "type": "invalid_request_error"}}
         if scenario == "badjson" and n == 1:
             return 200, chat_response("Sorry, I cannot produce JSON right now.")
         if scenario == "length" and n == 1:
@@ -222,6 +235,10 @@ def answer(scenario, role, n, user_prompt):
             return 200, chat_response(report_fix(user_prompt))
         if scenario == "history":
             return 200, chat_response(history_fix(user_prompt, n))
+        if scenario == "envafter":   # der Fix selbst ist harmlos; danach meldet das Programm einen Umgebungsfehler
+            return 200, chat_response(replace_fix(user_prompt, "Main.kt", "val count: Int = 3", "val count: Int = 3 // patched"))
+        if scenario.startswith("buildfile"):   # buildfile (Einzelmodell), buildfilepipe (Agent-Pipeline)
+            return 200, chat_response(buildfile_fix(user_prompt, n))
         if scenario in DETECT_FIXES:
             fixes = DETECT_FIXES[scenario]
             return 200, chat_response(replace_fix(user_prompt, *fixes[min(n, len(fixes)) - 1]))
@@ -256,6 +273,8 @@ def answer(scenario, role, n, user_prompt):
                                               "summary": "Root cause fixed."}))
 
     if role == "verifier":
+        if scenario == "verifier503":
+            return 503, {"error": {"message": "Service Unavailable", "type": "server_error"}}
         if scenario == "report" and error_name(user_prompt) == "wrong_data_type":
             return 200, chat_response(json.dumps({
                 "confirmed": False,
@@ -303,6 +322,9 @@ class Handler(BaseHTTPRequestHandler):
                     "reviewed": re.findall(r"^===== REVIEW: (.+) =====$", user_prompt, re.M),
                     "cross": "===== CROSS-COMPONENT CONTEXT =====" in user_prompt,
                     "prompt_chars": len(user_prompt),
+                    "analysis_scope": "analysis_scope" in user_prompt,
+                    "fix_attempts_zero": '"fix_attempts": 0' in user_prompt,
+                    "has_source": '"content"' in user_prompt and '"source_code"' in user_prompt,
                     "first_file": next((p for p, _ in request_files(user_prompt)), None)
                                   if "\n\nChecklist:\n" in user_prompt else None,
                     "explanation_language": (re.search(
