@@ -78,6 +78,11 @@ int StackPipeline::run(const WebPipelineOptions& options, const std::vector<std:
 
     // shared by the hooks below; the loop calls them long after this function set them up
     auto toolchain = std::make_shared<StackToolchain>(stack);
+    toolchain->setRunTests(options.runtime);
+    if (!options.runtime) {
+        std::cout << "[CHECKS] Test runs (pytest, jest, vitest) are skipped to save time; "
+                     "start with --runtime to run them.\n";
+    }
 
     // project-relative source files, used to find related files in other components
     std::vector<std::string> relativeFiles;
@@ -114,6 +119,28 @@ int StackPipeline::run(const WebPipelineOptions& options, const std::vector<std:
         return StackContext::select(stack, relativeFiles, relevantFiles, errors);
     };
 
+    // Missing modules of code whose component could not be set up are an environment problem.
+    // The component is the one that ran the check, or the Python/Node component whose folder
+    // holds the file (alembic's env.py belongs to the backend).
+    hooks.setupProblem = [stack, toolchain](const CodeError& e) -> std::string {
+        const auto& notBuilt = toolchain->notBuilt();
+        if (notBuilt.empty()) return "";
+        auto it = notBuilt.find(e.component);
+        if (it != notBuilt.end()) return e.component + ": " + it->second;
+        const StackComponent* owner = nullptr;
+        for (const auto& c : stack.components) {
+            if (c.kind == "sql") continue;
+            const std::string prefix = c.root == "." ? "" : c.root + "/";
+            if (e.file.compare(0, prefix.size(), prefix) != 0) continue;
+            if (!owner || c.root.size() > owner->root.size() || owner->root == ".") owner = &c;
+        }
+        if (owner) {
+            it = notBuilt.find(owner->name);
+            if (it != notBuilt.end()) return owner->name + ": " + it->second;
+        }
+        return "";
+    };
+
     hooks.extendReport = [stack, toolchain](json& report) {
         json components = json::array();
         for (const auto& c : stack.components) {
@@ -124,5 +151,7 @@ int StackPipeline::run(const WebPipelineOptions& options, const std::vector<std:
                            {"sql_dialect", stack.sqlDialect}, {"skipped_steps", toolchain->skipped()}};
     };
 
-    return WebPipeline::runWithHooks(options, hooks);
+    WebPipelineOptions stackOptions = options;
+    stackOptions.pipeline = "fullstack";
+    return WebPipeline::runWithHooks(stackOptions, hooks);
 }

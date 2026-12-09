@@ -205,6 +205,71 @@ TEST_CASE("toolchain: commands are stopped by the timeout") {
     CHECK(steps[0].result.output.find("command timed out after 1 seconds") != std::string::npos);
 }
 
+TEST_CASE("toolchain: a failed setup is tried once and skips the checks that need it") {
+    TempProject p;
+    p.write("api/app.py", "def ok():\n    return 1\n");
+    p.write("api/test_app.py", "from app import ok\n\ndef test_ok():\n    assert ok() == 1\n");
+    p.write("api/requirements.txt", "this is not a valid requirement ===\n");   // pip fails at once, no network
+    p.write("web/package.json", R"({"name": "web", "dependencies": {"left-pad": "1.3.0"}})");
+    p.write("web/src/index.js", "module.exports = 1;\n");
+    p.write(".buggai.json", R"({"stack": "fullstack"})");
+
+    const ProjectStack stack = StackDetector::detect(p.path());
+    REQUIRE(stack.find("api") != nullptr);
+    StackToolchain toolchain(stack);
+
+    std::vector<SetupStep> setup;
+    { QuietStdout quiet; setup = toolchain.setup(); }
+    REQUIRE(toolchain.notBuilt().count("api") == 1);
+    int apiSteps = 0;
+    for (const auto& s : setup) apiSteps += s.name.rfind("api: ", 0) == 0;
+    CHECK(apiSteps <= 2);                                   // venv + pip, no retry
+
+    std::vector<SetupStep> checks;
+    { QuietStdout quiet; checks = toolchain.check(""); }
+    bool compiled = false, tested = false;
+    for (const auto& s : checks) {
+        compiled = compiled || (s.name == "api: compileall" && !s.skipped);
+        tested = tested || (s.name == "api: pytest" && !s.skipped);
+    }
+    CHECK(compiled);                                        // syntax check needs no dependencies
+    CHECK(!tested);
+    bool reported = false;
+    for (const auto& s : toolchain.skipped()) reported = reported || s.rfind("api: pytest (setup failed: ", 0) == 0;
+    CHECK(reported);
+}
+
+TEST_CASE("toolchain: workspace members are installed once by their root, tests are optional") {
+    TempProject p;
+    p.write("web/package.json", R"({"name": "web", "workspaces": ["packages/*", "plugins/*"],
+                                    "dependencies": {"left-pad": "1.3.0"}, "scripts": {"test": "jest"}})");
+    p.write("web/packages/ui/package.json", R"({"name": "ui", "dependencies": {"left-pad": "1.3.0"}})");
+    p.write("web/plugins/chart/package.json", R"({"name": "chart", "dependencies": {"left-pad": "1.3.0"}})");
+    p.write("ws/package.json", R"({"name": "ws", "dependencies": {"left-pad": "1.3.0"}})");   // not a member
+    p.write(".buggai.json", R"({"stack": "fullstack"})");
+
+    const ProjectStack stack = StackDetector::detect(p.path());
+    REQUIRE(stack.find("web") && stack.find("ui") && stack.find("chart") && stack.find("ws"));
+    StackToolchain toolchain(stack);
+
+    // the toolchain keeps its own copy of the stack: compare names, not pointers
+    REQUIRE(toolchain.workspaceRootOf(*stack.find("ui")) != nullptr);
+    CHECK(toolchain.workspaceRootOf(*stack.find("ui"))->name == "web");
+    REQUIRE(toolchain.workspaceRootOf(*stack.find("chart")) != nullptr);
+    CHECK(toolchain.workspaceRootOf(*stack.find("chart"))->name == "web");
+    CHECK(toolchain.workspaceRootOf(*stack.find("ws")) == nullptr);
+    CHECK(toolchain.workspaceRootOf(*stack.find("web")) == nullptr);
+
+    CHECK(toolchain.commandsFor(*stack.find("ui"), "setup").empty());
+    CHECK(toolchain.commandsFor(*stack.find("chart"), "setup").empty());
+    CHECK(toolchain.commandsFor(*stack.find("web"), "setup").size() == 1);
+    CHECK(toolchain.commandsFor(*stack.find("ws"), "setup").size() == 1);
+
+    CHECK(commandFor(toolchain.commandsFor(*stack.find("web"), "check"), "jest") != nullptr);
+    toolchain.setRunTests(false);
+    CHECK(commandFor(toolchain.commandsFor(*stack.find("web"), "check"), "jest") == nullptr);
+}
+
 TEST_CASE("toolchain: check commands cannot see a configured database URL") {
     TempProject p;
     p.write("db/001.sql", "SELECT 1;\n");

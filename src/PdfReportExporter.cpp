@@ -1,4 +1,5 @@
 #include "PdfReportExporter.h"
+#include "Utf8.h"
 
 #include <algorithm>
 #include <cctype>
@@ -264,8 +265,8 @@ void writeValue(Section& section, const ojson& value, int indent, std::vector<Sp
     const bool container = value.is_object() || value.is_array();
     if (!container || value.empty() || depth >= MAX_DEPTH) {
         if (value.is_string()) emit(quoted(value.get<std::string>()), S_STRING);
-        else if (value.is_number()) emit(value.dump(), S_NUMBER);
-        else if (value.is_boolean() || value.is_null()) emit(value.dump(), S_LITERAL);
+        else if (value.is_number()) emit(value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), S_NUMBER);
+        else if (value.is_boolean() || value.is_null()) emit(value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), S_LITERAL);
         else emit(value.dump(-1, ' ', false, ojson::error_handler_t::replace), S_PUNCT);   // {} / [] / too deep
         return;
     }
@@ -1010,7 +1011,7 @@ void drawSpans(std::string& out, const std::vector<Span>& spans, double x, doubl
 }
 
 std::string fit(const std::string& text, size_t maxChars) {
-    return text.size() <= maxChars ? text : text.substr(0, maxChars - 3) + "...";
+    return text.size() <= maxChars ? text : utf8_safe_truncate(text, maxChars - 3) + "...";
 }
 
 std::string pageContent(const Section& section, size_t begin, size_t end, size_t pageNumber, size_t pageCount,
@@ -1493,8 +1494,8 @@ PdfReportExporter::~PdfReportExporter() {
     finish();   // covers every return path of a run
 }
 
-// Path of a PDF: folder = output_dir or the folder of the JSON, name = JSON file name
-// without ".json" + suffix. Empty when there is neither a JSON file nor an output folder.
+// Path of a PDF: folder = output_dir, else the folder of the JSON, else the current working
+// directory (no --json-out, no output folder); name = JSON file name without ".json" + suffix.
 std::string PdfReportExporter::targetFor(const std::string& jsonPath, const std::string& fallbackName,
                                          const std::string& suffix, std::string& displayName) const {
     fs::path json(jsonPath);
@@ -1506,7 +1507,7 @@ std::string PdfReportExporter::targetFor(const std::string& jsonPath, const std:
     fs::path dir;
     if (!config_.outputDir.empty()) dir = config_.outputDir;
     else if (!jsonPath.empty()) dir = json.parent_path();
-    else return "";
+    else dir = fs::current_path();
 
     return (dir / (base + suffix)).string();
 }
@@ -1541,7 +1542,6 @@ bool PdfReportExporter::exportJson(const std::string& jsonText, const std::strin
     try {
         std::string name;
         const std::string path = targetFor(jsonPath, fallbackName, ".pdf", name);
-        if (path.empty()) return false;   // no JSON file and no output folder: nothing to do
 
         // remember the document for the combined report; a rewritten JSON replaces its entry
         auto existing = std::find_if(reports_.begin(), reports_.end(), [&](const Document& d) { return d.name == name; });

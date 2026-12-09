@@ -56,6 +56,40 @@ void ArgumentParser::parse(int argc, char* argv[]){
             else if (arg == "--runtime") {
                 runtimeChecks = true;
             }
+            else if (arg == "--auto-install") {
+                autoInstall = true;
+            }
+            else if (arg == "--setup-timeout" || arg == "--setup-budget" || arg == "--check-timeout"
+                     || arg == "--check-budget" || arg == "--max-files" || arg == "--max-iterations"
+                     || arg == "--max-bugs" || arg == "--batch-tokens") {
+                if (i + 1 >= argc) throw std::invalid_argument("Expected a number after " + arg);
+                int value = 0;
+                try { value = std::stoi(argv[++i]); } catch (...) { value = 0; }
+                if (value <= 0) throw std::invalid_argument("Invalid value for " + arg + " (number > 0)");
+                if (arg == "--setup-timeout") limits.setupTimeout = value;
+                else if (arg == "--setup-budget") limits.setupBudget = value;
+                else if (arg == "--check-timeout") limits.checkTimeout = value;
+                else if (arg == "--check-budget") limits.checkBudget = value;
+                else if (arg == "--max-files") limits.maxFiles = value;
+                else if (arg == "--max-iterations") limits.maxIterations = value;
+                else if (arg == "--max-bugs") limits.maxBugs = value;
+                else limits.batchTokens = value;
+            }
+            else if (arg == "--no-ai-review") {
+                limits.aiReview = false;
+            }
+            else if (arg == "--report-format") {
+                if (i + 1 >= argc) throw std::invalid_argument("Expected md,json,pdf after " + arg);
+                limits.reportFormats = argv[++i];
+                for (size_t start = 0; start <= limits.reportFormats.size();) {
+                    const size_t comma = limits.reportFormats.find(',', start);
+                    const std::string f = limits.reportFormats.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                    if (f != "md" && f != "json" && f != "pdf")
+                        throw std::invalid_argument("Invalid value for --report-format: " + f + " (allowed: md, json, pdf)");
+                    if (comma == std::string::npos) break;
+                    start = comma + 1;
+                }
+            }
             else if (arg == "--stack") {
                 if (i + 1 >= argc) throw std::invalid_argument("Expected auto, fullstack or legacy after " + arg);
                 stackMode = argv[++i];
@@ -146,6 +180,7 @@ void ArgumentParser::parse(int argc, char* argv[]){
     bool ArgumentParser::isGdbUsed() const { return useGdb; }
     bool ArgumentParser::isValgrindUsed() const { return useValgrind; }
     bool ArgumentParser::isRuntimeUsed() const { return runtimeChecks; }
+    bool ArgumentParser::isAutoInstallUsed() const { return autoInstall; }
     std::string ArgumentParser::getStackMode() const { return stackMode; }
     bool ArgumentParser::isPdfDisabled() const { return noPdf; }
     bool ArgumentParser::isPdfCombinedDisabled() const { return noPdfCombined; }
@@ -180,7 +215,25 @@ void ArgumentParser::parse(int argc, char* argv[]){
         std::cout << "                      Beispiel: -e .cpp,.h,.txt\n";
         std::cout << "  --gdb               Nutze GDB für Crash-Analyse\n";
         std::cout << "  --valgrind          Nutze Valgrind für Memory-Check\n";
-        std::cout << "  --runtime           PHP/JS: Tests mit Xdebug / Node Stacktraces ausführen\n";
+        std::cout << "  --runtime           Tests ausführen (pytest, jest, vitest, PHP-Tests mit Xdebug)\n";
+        std::cout << "                      Standard: aus, nur Syntax-, Lint-, Typ- und SQL-Prüfungen\n";
+        std::cout << "  --auto-install      Setup darf fehlende Tools installieren (apt, NodeSource, DB-Server)\n";
+        std::cout << "                      Standard: nur einmal versuchen und melden, was fehlt\n";
+        std::cout << "\n  Ablauf: Setup und Checks laufen genau EINMAL mit festem Zeitlimit, danach geht\n"
+                     "  alles Gefundene (Check-Fehler mit Datei+Zeile und AI-Review) in den Fix-Loop.\n";
+        std::cout << "  --setup-timeout <s> Zeitlimit pro Setup-Befehl, z. B. pip/uv/npm (Standard: 120)\n";
+        std::cout << "  --setup-budget <s>  Zeitbudget aller Setup-Befehle zusammen (Standard: 300)\n";
+        std::cout << "  --check-timeout <s> Zeitlimit pro Check, z. B. compileall/tsc (Standard: 60)\n";
+        std::cout << "  --check-budget <s>  Zeitbudget aller Checks zusammen (Standard: 180)\n";
+        std::cout << "                      Bei Timeout wird die ganze Prozessgruppe beendet, der Schritt\n"
+                     "                      gilt als 'skipped' und der Lauf geht weiter.\n";
+        std::cout << "  --no-ai-review      Kein AI-Review des Quellcodes (nur Check-Fehler fixen)\n";
+        std::cout << "  --max-files <n>     Dateien, die das AI-Review liest (Standard: 40)\n";
+        std::cout << "  --batch-tokens <n>  Geschätzte Tokens pro AI-Review-Anfrage (Standard: 30000)\n";
+        std::cout << "  --max-bugs <n>      Bugs, die in den Fix-Loop gehen (Standard: 20)\n";
+        std::cout << "  --max-iterations <n> Fix-Versuche pro Bug (Standard: 3)\n";
+        std::cout << "  --report-format <l> Report-Formate, Komma-getrennt: md,json,pdf (Standard: alle)\n";
+        std::cout << "                      Der Report entsteht immer, auch bei Fehlern und Ctrl+C (Teil-Report).\n\n";
         std::cout << "  --stack <mode>      Fullstack-Erkennung (Python + JS/TS + SQL + Services):\n";
         std::cout << "                      auto (Standard), fullstack (erzwingen), legacy (aus)\n";
         std::cout << "  --json-out <file>   Speichere JSON-Report in Datei\n";

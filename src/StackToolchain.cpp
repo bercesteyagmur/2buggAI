@@ -2,11 +2,14 @@
 #include "EnvironmentManager.h"
 #include "ProcessRunner.h"
 #include "ShellQuote.h"
+#include "RunControl.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
+#include <fnmatch.h>
 #include <fstream>
 #include <iostream>
 #include <set>
@@ -18,8 +21,6 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr int DEFAULT_CHECK_TIMEOUT = 300;   // seconds
-constexpr int DEFAULT_SETUP_TIMEOUT = 900;   // dependency installation can be slow
 
 std::string readFile(const fs::path& p) {
     std::ifstream in(p);
@@ -76,6 +77,38 @@ std::vector<std::string> sqlFiles(const fs::path& root) {
         return name.find(".down.") == std::string::npos && name != "down.sql"
             && name.find("rollback") == std::string::npos;
     });
+}
+
+// Workspace patterns of a node project root: package.json "workspaces" (array, or
+// {"packages": [...]} for yarn) and pnpm-workspace.yaml "packages:" entries.
+std::vector<std::string> workspacePatterns(const fs::path& root) {
+    std::vector<std::string> patterns;
+    const json pkg = readJsonFile(root / "package.json");
+    if (pkg.contains("workspaces")) {
+        json list = pkg["workspaces"];
+        if (list.is_object() && list.contains("packages")) list = list["packages"];
+        if (list.is_array()) {
+            for (const auto& p : list) if (p.is_string()) patterns.push_back(p.get<std::string>());
+        }
+    }
+    std::istringstream yaml(readFile(root / "pnpm-workspace.yaml"));
+    bool inPackages = false;
+    for (std::string line; std::getline(yaml, line);) {
+        const size_t start = line.find_first_not_of(" \t");
+        if (start == std::string::npos) continue;
+        if (start == 0) { inPackages = line.rfind("packages:", 0) == 0; continue; }
+        if (!inPackages || line[start] != '-') continue;
+        std::string p = line.substr(start + 1);
+        p.erase(0, p.find_first_not_of(" \t"));
+        p.erase(p.find_last_not_of(" \t\r") + 1);
+        if (p.size() >= 2 && (p.front() == '\'' || p.front() == '"')) p = p.substr(1, p.size() - 2);
+        patterns.push_back(p);
+    }
+    for (auto& p : patterns) {
+        if (p.rfind("./", 0) == 0) p = p.substr(2);
+        while (!p.empty() && p.back() == '/') p.pop_back();
+    }
+    return patterns;
 }
 
 bool shellSucceeds(const std::string& command) {
@@ -168,16 +201,37 @@ bool StackToolchain::splitStepName(const std::string& step, std::string& compone
     return true;
 }
 
+const StackComponent* StackToolchain::workspaceRootOf(const StackComponent& c) const {
+    if (c.kind != "node") return nullptr;
+    const StackComponent* best = nullptr;
+    for (const auto& other : stack_.components) {
+        if (&other == &c || other.kind != "node") continue;
+        const std::string prefix = other.root == "." ? "" : other.root + "/";
+        if (c.root == "." || c.root.compare(0, prefix.size(), prefix) != 0) continue;
+        const std::string rel = c.root.substr(prefix.size());
+        for (const auto& pattern : workspacePatterns(absoluteRoot(other))) {
+            if (pattern.empty() || pattern[0] == '!') continue;
+            if (fnmatch(pattern.c_str(), rel.c_str(), 0) == 0) {
+                if (!best || other.root.size() > best->root.size()) best = &other;   // innermost root
+                break;
+            }
+        }
+    }
+    return best;
+}
+
 std::string StackToolchain::absoluteRoot(const StackComponent& c) const {
     std::error_code ec;
     const fs::path p = fs::weakly_canonical(fs::path(stack_.projectRoot) / c.root, ec);
     return ec ? (fs::path(stack_.projectRoot) / c.root).string() : p.string();
 }
 
+// Per-command limit: --setup-timeout / --check-timeout (.buggai.json "timeout_sec" for checks).
+// runCommands additionally caps it by the remaining budget of the phase.
 int StackToolchain::timeoutFor(const std::string& phase) const {
     const int configured = stack_.config.timeoutSec;
-    if (phase == "setup") return std::max(DEFAULT_SETUP_TIMEOUT, configured);
-    return configured > 0 ? configured : DEFAULT_CHECK_TIMEOUT;
+    if (phase == "setup") return runLimits().setupTimeout;
+    return configured > 0 ? configured : runLimits().checkTimeout;
 }
 
 // The component's own virtualenv if it exists (created by the setup phase), else python3.
@@ -196,13 +250,22 @@ std::vector<StackCommand> StackToolchain::pythonCommands(const StackComponent& c
     const std::string venvPython = EnvironmentManager::getPythonExecutable(root.string());
     const std::string venvBin = fs::path(venvPython).parent_path().string();
     const std::string venvDir = fs::path(venvBin).parent_path().string();
-    const bool tests = hasPythonTests(root);
+    const bool tests = runTests_ && hasPythonTests(root);
 
     auto add = [&](const std::string& tool, const std::string& command, const std::string& skip = "") {
         commands.push_back({c.name, tool, phase, command, skip});
     };
 
     if (phase == "setup") {
+        // uv project (uv.lock next to pyproject.toml): one `uv sync` into the component venv
+        if (fs::exists(root / "uv.lock") && fs::exists(root / "pyproject.toml")
+            && WebEnvironmentManager::commandExists("uv")) {
+            std::string sync = "UV_PROJECT_ENVIRONMENT=" + ShellQuote::quote(venvDir) + " uv sync --frozen --no-progress";
+            if (tests) sync += " && (" + ShellQuote::quote(venvPython) + " -c 'import pytest' 2>/dev/null || uv pip install --python "
+                + ShellQuote::quote(venvPython) + " -q pytest)";
+            add("uv sync", sync);
+            return commands;
+        }
         std::string install;
         if (fs::exists(root / "requirements.txt")) install = "-r requirements.txt";
         else if (readFile(root / "pyproject.toml").find("[project]") != std::string::npos) install = "-e .";
@@ -267,9 +330,13 @@ std::vector<StackCommand> StackToolchain::nodeCommands(const StackComponent& c, 
         commands.push_back({c.name, tool, phase, command, missing.empty() ? skip : missing});
     };
 
+    const StackComponent* workspace = workspaceRootOf(c);
     if (phase == "setup") {
+        if (workspace) return commands;   // installed by the workspace root
+        // a workspace root installs the dependencies of all its members, even without own ones
         const bool hasDeps = (pkg.contains("dependencies") && !pkg["dependencies"].empty())
-                          || (pkg.contains("devDependencies") && !pkg["devDependencies"].empty());
+                          || (pkg.contains("devDependencies") && !pkg["devDependencies"].empty())
+                          || !workspacePatterns(root).empty();
         if (!hasDeps) return commands;
 
         std::string install = pm + " install";
@@ -279,13 +346,32 @@ std::vector<StackCommand> StackToolchain::nodeCommands(const StackComponent& c, 
         return commands;
     }
 
-    const std::string bin = "PATH=\"$PWD/node_modules/.bin:$PATH\" ";
-    const std::string notInstalled = fs::exists(root / "node_modules") ? "" : "dependencies are not installed";
+    // Tools of the component, and of the workspace root where npm/pnpm/yarn hoist them.
+    std::vector<fs::path> binDirs = {root / "node_modules" / ".bin"};
+    if (workspace) binDirs.push_back(fs::path(absoluteRoot(*workspace)) / "node_modules" / ".bin");
+    auto hasBin = [&](const std::string& tool) {
+        return std::any_of(binDirs.begin(), binDirs.end(), [&](const fs::path& d) { return fs::exists(d / tool); });
+    };
+    std::string pathValue = "$PWD/node_modules/.bin";
+    if (workspace) {
+        std::string dir = binDirs.back().string();
+        std::string escaped;
+        for (char ch : dir) { if (ch == '"' || ch == '$' || ch == '\\' || ch == '`') escaped += '\\'; escaped += ch; }
+        pathValue += ":" + escaped;
+    }
+    const std::string bin = "PATH=\"" + pathValue + ":$PATH\" ";
+    const bool installed = fs::exists(root / "node_modules")
+        || (workspace && fs::exists(fs::path(absoluteRoot(*workspace)) / "node_modules"));
+    const std::string notInstalled = installed ? "" : "dependencies are not installed";
 
     // Same detection as for PHP/JS projects: a tsc based "typecheck" script, vue-tsc or tsc.
     const std::string typeCheck = WebEnvironmentManager::typeCheckCommand(root.string());
     if (!typeCheck.empty()) add("tsc", bin + typeCheck, notInstalled);
-    else if (fs::exists(root / "tsconfig.json")) add("tsc", bin + "tsc --noEmit --pretty false", "typescript is not installed");
+    else if (fs::exists(root / "tsconfig.json")) {
+        if (hasBin("vue-tsc")) add("tsc", bin + "vue-tsc --noEmit --pretty false");
+        else if (hasBin("tsc")) add("tsc", bin + "tsc --noEmit --pretty false");
+        else add("tsc", bin + "tsc --noEmit --pretty false", "typescript is not installed");
+    }
 
     bool eslintConfig = pkg.contains("eslintConfig");
     for (const char* name : {"eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts",
@@ -293,16 +379,16 @@ std::vector<StackCommand> StackToolchain::nodeCommands(const StackComponent& c, 
         eslintConfig = eslintConfig || fs::exists(root / name);
     }
     if (eslintConfig) {
-        add("eslint", bin + "eslint .", fs::exists(root / "node_modules/.bin/eslint") ? "" : "eslint is not installed");
+        add("eslint", bin + "eslint .", hasBin("eslint") ? "" : "eslint is not installed");
     }
 
     if (fs::exists(root / "prisma/schema.prisma")) {
         // "validate" only parses the schema; the URL is a placeholder that is never opened
         add("prisma", bin + "DATABASE_URL=file:./buggai-dry-run.db prisma validate",
-            fs::exists(root / "node_modules/.bin/prisma") ? "" : "prisma is not installed");
+            hasBin("prisma") ? "" : "prisma is not installed");
     }
 
-    const std::string testScript = WebEnvironmentManager::testCommand(root.string());   // jest / vitest scripts only
+    const std::string testScript = runTests_ ? WebEnvironmentManager::testCommand(root.string()) : "";   // jest / vitest scripts only
     if (!testScript.empty()) {
         const std::string script = pkg["scripts"][testScript].get<std::string>();
         add(script.find("vitest") != std::string::npos ? "vitest" : "jest", pm + " run " + testScript, notInstalled);
@@ -337,7 +423,13 @@ std::vector<StackCommand> StackToolchain::sqlCommands(const StackComponent& c, c
         }
     }
 
-    if (fs::exists(root / "alembic.ini")) {
+    // alembic.ini in the component, migrations/ or alembic/; called with -c, so the config is
+    // found no matter where the command runs. No alembic.ini: no alembic step at all.
+    fs::path alembicIni;
+    for (const fs::path& candidate : {root / "alembic.ini", root / "migrations" / "alembic.ini", root / "alembic" / "alembic.ini"}) {
+        if (fs::exists(candidate)) { alembicIni = candidate; break; }
+    }
+    if (!alembicIni.empty()) {
         // Offline mode ("--sql") renders the migrations to SQL without opening a connection.
         std::string venvBin;
         for (const auto& other : stack_.components) {
@@ -346,7 +438,7 @@ std::vector<StackCommand> StackToolchain::sqlCommands(const StackComponent& c, c
             }
         }
         const std::string alembic = findTool(venvBin, "alembic");
-        commands.push_back({c.name, "alembic", phase, alembic + " upgrade head --sql",
+        commands.push_back({c.name, "alembic", phase, alembic + " -c " + ShellQuote::quote(alembicIni.string()) + " upgrade head --sql",
                             alembic.empty() ? "alembic is not installed" : ""});
     }
     return commands;
@@ -399,46 +491,76 @@ std::vector<SetupStep> StackToolchain::runCommands(const std::vector<StackComman
     for (const auto& cmd : commands) {
         const std::string name = stepName(cmd.component, cmd.tool);
 
-        if (!cmd.skipReason.empty()) {
-            const std::string entry = name + " (" + cmd.skipReason + ")";
-            if (std::find(skipped_.begin(), skipped_.end(), entry) == skipped_.end()) {
-                skipped_.push_back(entry);
-                std::cout << "\n--- " << name << " ---\n[SKIPPED] " << cmd.skipReason << "\n";
+        std::string skipReason = cmd.skipReason;
+        if (cmd.phase == "check") {
+            // Syntax checks and the SQL dry run work without installed dependencies;
+            // everything else would only report the failed installation again. The failed
+            // setup is the root cause, so it replaces e.g. "pytest is not installed".
+            static const std::set<std::string> standalone = {"compileall", "ruff", "flake8", "sql", "sqlfluff"};
+            auto failed = notBuilt_.find(cmd.component);
+            const StackComponent* self = stack_.find(cmd.component);
+            if (failed == notBuilt_.end() && self && cmd.tool == "alembic") {
+                // env.py imports the application: the Python component around the migrations
+                const StackComponent* owner = nullptr;
+                for (const auto& other : stack_.components) {
+                    if (other.kind != "python") continue;
+                    const std::string prefix = other.root == "." ? "" : other.root + "/";
+                    const bool contains = other.root == "." || self->root == other.root
+                                       || self->root.compare(0, prefix.size(), prefix) == 0;
+                    if (contains && (!owner || other.root.size() > owner->root.size())) owner = &other;
+                }
+                if (owner) failed = notBuilt_.find(owner->name);
+                if (failed != notBuilt_.end()) {
+                    skipReason = "setup failed: " + failed->first + ": " + failed->second;
+                    failed = notBuilt_.end();
+                }
             }
+            if (failed != notBuilt_.end() && !standalone.count(cmd.tool)) {
+                skipReason = "setup failed: " + failed->second;
+            }
+        }
+
+        // every command runs at most once: the budget of the phase decides whether it runs at all
+        int limit = 0;
+        if (skipReason.empty()) {
+            const int budget = phaseTimeout(cmd.phase);
+            if (budget == 0) skipReason = "Zeitbudget der Phase '" + cmd.phase + "' aufgebraucht";
+            limit = std::min(timeoutFor(cmd.phase), budget);
+        }
+
+        if (!skipReason.empty()) {
+            const std::string entry = name + " (" + skipReason + ")";
+            if (std::find(skipped_.begin(), skipped_.end(), entry) == skipped_.end()) skipped_.push_back(entry);
+            steps.push_back(SetupStep::skippedStep(name, cmd.command, skipReason));
             continue;
         }
 
         const StackComponent* component = stack_.find(cmd.component);
-        const int limit = timeoutFor(cmd.phase);
 
-        // Environment of check commands:
+        // Environment: non-interactive (CI=1, no prompts, stdin closed). Check commands also get
         //  DATABASE_URL            in-memory SQLite instead of whatever the shell has configured
         //  PYTHONPYCACHEPREFIX     keeps .pyc files out of the project
-        //  CI / NO_COLOR           one-shot test runs (no watch mode) and plain output for the parsers
-        std::string env;
+        //  NO_COLOR                plain output for the parsers
+        RunOptions options;
+        options.timeoutSec = limit;
+        options.nonInteractive = true;
         if (cmd.phase == "check") {
-            env = "env DATABASE_URL=sqlite:// PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX="
-                + ShellQuote::quote((fs::temp_directory_path() / "buggai_pycache").string())
-                + " CI=1 NO_COLOR=1 FORCE_COLOR=0 ";
+            options.env = {{"DATABASE_URL", "sqlite://"}, {"PYTHONDONTWRITEBYTECODE", "1"},
+                           {"PYTHONPYCACHEPREFIX", (fs::temp_directory_path() / "buggai_pycache").string()},
+                           {"NO_COLOR", "1"}, {"FORCE_COLOR", "0"}};
         }
 
         std::cout << "\n--- " << name << " ---\n$ " << cmd.command << "\n";
 
-        // timeout runs the command in its own process group and signals the whole group,
-        // so child processes (test workers, dev servers) are stopped as well.
+        // run_process runs the command in its own process group; on timeout the whole group
+        // (test workers, dev servers, ...) is stopped.
         SetupStep step;
         step.name = name;
         step.command = cmd.command;
-        step.result = run_capture("cd " + ShellQuote::quote(component ? absoluteRoot(*component) : stack_.projectRoot)
-                                  + " && " + env + "timeout --kill-after=10 " + std::to_string(limit)
-                                  + " bash -c " + ShellQuote::quote(cmd.command));
-
-        if (step.result.exit_code == 124 || step.result.exit_code == 137) {
-            // wording matches the checklist entry "command_timeout" (environment error)
-            const std::string note = "command timed out after " + std::to_string(limit) + " seconds\n";
-            std::cout << note;
-            step.result.output += note;
-        }
+        const auto start = std::chrono::steady_clock::now();
+        step.result = run_process("cd " + ShellQuote::quote(component ? absoluteRoot(*component) : stack_.projectRoot)
+                                  + " && " + cmd.command, options);
+        step.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         steps.push_back(step);
     }
     return steps;
@@ -450,15 +572,40 @@ std::vector<SetupStep> StackToolchain::setup() {
     std::cout << "╚══════════════════════════════════════════════════════════╝\n";
 
     std::vector<SetupStep> steps;
+    notBuilt_.clear();
+
+    // Workspace members are installed together with their root (one npm/pnpm/yarn install).
+    std::map<std::string, std::vector<std::string>> members;   // root name -> member names
+    for (const auto& c : stack_.components) {
+        if (const StackComponent* ws = workspaceRootOf(c)) members[ws->name].push_back(c.name);
+    }
+    for (const auto& [root, list] : members) {
+        std::cout << "\n[WORKSPACE] " << list.size() << " package(s) are installed with the workspace root '"
+                  << root << "' (no separate install)\n";
+    }
+
     for (const auto& c : stack_.components) {
         // one command at a time: later commands depend on earlier ones (venv before pip)
         for (const auto& cmd : commandsFor(c, "setup")) {
             const std::vector<SetupStep> result = runCommands({cmd});
-            if (result.empty()) continue;            // skipped
-            steps.push_back(result.front());
-            if (!result.front().ok()) break;         // e.g. no pip install without a venv
+            if (result.empty()) continue;
+            const SetupStep& step = result.front();
+            steps.push_back(step);
+            if (!step.ok()) {                        // e.g. no pip install without a venv
+                notBuilt_[c.name] = step.skipped ? cmd.tool + " skipped: " + step.skipReason
+                    : step.result.timed_out ? cmd.tool + " timed out after " + std::to_string(timeoutFor("setup")) + " s"
+                    : cmd.tool + " failed (exit code " + std::to_string(step.result.exit_code) + ")";
+                break;
+            }
         }
     }
+    // a member cannot be more complete than its workspace root
+    for (const auto& [root, list] : members) {
+        auto failed = notBuilt_.find(root);
+        if (failed == notBuilt_.end()) continue;
+        for (const auto& m : list) notBuilt_[m] = "workspace root " + root + ": " + failed->second;
+    }
+    // the message for the user is printed by the pipeline (WebEnvironmentManager::printSetupProblems)
     return steps;
 }
 

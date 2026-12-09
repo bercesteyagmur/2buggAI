@@ -1,4 +1,5 @@
 #include "WebPipeline.h"
+#include "Utf8.h"
 #include "CodeChanger.h"
 #include "FixRecord.h"
 #include "ErrorCollector.h"
@@ -7,6 +8,16 @@
 #include "LanguageDetector.h"
 #include "OpenAiClient.h"
 #include "PdfReportExporter.h"
+#include "AiReview.h"
+#include "BugCollector.h"
+#include "FixHistory.h"
+#include "ProcessRunner.h"
+#include "RunControl.h"
+#include "RunReport.h"
+#include "ShellQuote.h"
+#include "UnifiedDiff.h"
+#include "Versions.h"
+#include "EnvironmentManager.h"
 
 #include <nlohmann/json.hpp>
 
@@ -34,14 +45,13 @@ static std::string trim(const std::string& s) {
 }
 
 static std::string limit(const std::string& s, size_t maxChars) {
-    if (s.size() <= maxChars) return s;
-    return s.substr(0, maxChars / 2) + "\n...[truncated]...\n" + s.substr(s.size() - maxChars / 2);
+    return utf8_head_tail(s, maxChars);   // never cuts a multi-byte character
 }
 
 std::string WebPipeline::collectErrorOutput(const std::vector<SetupStep>& steps) {
     std::string out;
     for (const auto& s : steps) {
-        if (s.ok()) continue;
+        if (s.ok() || s.skipped) continue;
 
         out += "===== STEP: " + s.name + " | exit code " + std::to_string(s.result.exit_code) + " =====\n";
 
@@ -206,18 +216,6 @@ std::vector<std::string> WebPipeline::filesForError(const std::string& errorName
     return files;
 }
 
-static std::vector<std::string> matchAll(ErrorMatcher& matcher, const std::string& output,
-                                         const std::set<std::string>& languages) {
-    std::vector<std::string> detected;
-    for (const auto& lang : languages) {
-        for (const auto& e : matcher.match(output, lang)) {
-            if (std::find(detected.begin(), detected.end(), e) == detected.end()) detected.push_back(e);
-        }
-    }
-    ErrorCollector collector;
-    return collector.sortedErrors(detected);
-}
-
 static std::string relevantOutput(const std::string& output, const std::vector<std::string>& files,
                                   const std::vector<std::string>& keywords) {
     std::string out;
@@ -254,349 +252,468 @@ int WebPipeline::run(const WebPipelineOptions& options, const std::vector<std::s
     return runWithHooks(options, hooks);
 }
 
+static void banner(const std::string& title) {
+    std::cout << "\n╔══════════════════════════════════════════════════════════╗\n";
+    std::cout << "║  " << title;
+    // pad to the box width (titles are ASCII)
+    for (size_t i = title.size(); i < 56; ++i) std::cout << ' ';
+    std::cout << "║\n╚══════════════════════════════════════════════════════════╝\n";
+}
+
+MiniCheck WebPipeline::miniVerify(const std::string& projectRoot, const std::string& relativeFile) {
+    MiniCheck mc;
+    const std::string lang = LanguageDetector::languageOf(relativeFile);
+    const std::string ext = fs::path(relativeFile).extension().string();
+    const std::string full = (fs::path(projectRoot) / relativeFile).string();
+    std::string command;
+
+    if (lang == "python") {
+        // the project's own virtualenv (created by the setup, e.g. uv with the required
+        // Python) from the file's folder up to the root, then the system python3
+        const LangVersion required = Versions::requiredPython(projectRoot, relativeFile);
+        std::vector<std::string> interpreters;
+        const fs::path root = fs::path(projectRoot).lexically_normal();
+        for (fs::path dir = (root / relativeFile).parent_path();; dir = dir.parent_path()) {
+            for (const char* venv : {".venv", "venv"}) {
+                if (fs::exists(dir / venv / "bin" / "python")) interpreters.push_back((dir / venv / "bin" / "python").string());
+            }
+            if (dir == root || dir.generic_string().size() <= root.generic_string().size()) break;
+        }
+        interpreters.push_back(EnvironmentManager::getPythonExecutable(projectRoot));
+        interpreters.push_back("python3");
+
+        std::string python;
+        LangVersion newest;
+        for (const auto& candidate : interpreters) {
+            if (candidate != "python3" && !fs::exists(candidate)) continue;
+            const LangVersion v = Versions::ofExecutable(candidate);
+            if (!v.known()) continue;
+            if (newest < v) newest = v;
+            if (!required.known() || !(v < required)) { python = candidate; break; }
+        }
+        if (!newest.known()) { mc.name = "py_compile nicht möglich (kein Python gefunden)"; return mc; }
+        if (python.empty()) {
+            mc.name = "py_compile übersprungen (Python " + newest.str() + " lokal < " + required.str() + " gefordert)";
+            return mc;
+        }
+        mc.name = "py_compile (Python " + Versions::ofExecutable(python).str() + ")";
+        command = (python == "python3" ? python : ShellQuote::quote(python)) + " -m py_compile " + ShellQuote::quote(full);
+    } else if (ext == ".js" || ext == ".mjs" || ext == ".cjs") {
+        const LangVersion required = Versions::requiredNode(projectRoot, relativeFile);
+        const LangVersion local = Versions::localNode();
+        if (!local.known()) { mc.name = "node --check nicht möglich (node fehlt)"; return mc; }
+        if (required.known() && local < required) {
+            mc.name = "node --check übersprungen (Node " + local.str() + " lokal < " + required.str() + " gefordert)";
+            return mc;
+        }
+        mc.name = "node --check";
+        command = "node --check " + ShellQuote::quote(full);
+    } else {
+        mc.name = "keine Datei-Prüfung für diesen Dateityp";
+        return mc;
+    }
+
+    RunOptions options;
+    options.echo = false;
+    options.timeoutSec = runLimits().miniCheckTimeout;
+    options.nonInteractive = true;
+    options.env = {{"PYTHONPYCACHEPREFIX", (fs::temp_directory_path() / "buggai_pycache").string()}};
+    const RunResult r = run_process(command, options);
+    mc.ran = true;
+    mc.ok = r.exit_code == 0;
+    mc.output = limit(r.output, 3000);
+    return mc;
+}
+
+std::string WebPipeline::rejectFix(const std::string& original, const std::string& fixed) {
+    auto lines = [](const std::string& text) {
+        std::vector<std::string> out;
+        std::istringstream in(text);
+        for (std::string line; std::getline(in, line);) out.push_back(line);
+        return out;
+    };
+    const std::vector<std::string> before = lines(original), after = lines(fixed);
+    const long removed = static_cast<long>(before.size()) - static_cast<long>(after.size());
+    if (before.size() >= 40 && removed > 20 && after.size() * 4 < before.size() * 3) {
+        return "Fix würde " + std::to_string(removed) + " von " + std::to_string(before.size())
+             + " Zeilen löschen (vermutlich unvollständige Antwort des Modells) - verworfen";
+    }
+    if (fixed.find("...[truncated]...") != std::string::npos && original.find("...[truncated]...") == std::string::npos) {
+        return "Fix enthält die Kürzungsmarke statt des vollständigen Codes - verworfen";
+    }
+    // new comment lines that stand in for code: "# ... rest of the file", "// existing code"
+    static const std::regex placeholder(
+        R"re(^\s*(#|//|/\*|\*|<!--)\s*(\.\.\.|…|.*\b(rest of (the )?(file|code|class|module|function|methods?)|existing code|code (around|above|below) here|remaining (code|methods|functions)|unchanged|omitted for brevity|same as (before|above))\b))re",
+        std::regex::icase);
+    std::set<std::string> known(before.begin(), before.end());
+    for (const auto& line : after) {
+        if (known.count(line)) continue;
+        if (line.size() < 300 && std::regex_search(line, placeholder)) {
+            return "Fix enthält einen Platzhalter statt Code (\"" + utf8_safe_truncate(trim(line), 80) + "\") - verworfen";
+        }
+    }
+    return "";
+}
+
+namespace {
+
+// Text the Debugger gets for one bug (instead of the whole compiler output).
+std::string bugRequestText(const Bug& b, const std::string& errorOutput) {
+    std::string s = "Bug found by " + std::string(b.source == "ai_review" ? "the AI review of the source code"
+                                                                         : "the check '" + b.step + "' (tool: " + b.tool + ")") + "\n";
+    s += "Location: " + b.file + ":" + std::to_string(b.line) + "\n";
+    s += "Category: " + b.category + ", severity: " + b.severity + "\n";
+    s += "Message: " + b.message + "\n";
+    if (b.source == "check") {
+        const std::string related = relevantOutput(errorOutput, {b.file}, {});
+        if (!related.empty()) s += "\nRelated tool output:\n" + limit(related, 8000) + "\n";
+    } else if (!b.proposedFix.empty()) {
+        s += "\nProposed fix of the reviewer (a hint only; verify that it is correct and complete):\n"
+             + limit(b.proposedFix, 6000) + "\n";
+    }
+    s += "\nFix exactly this bug at " + b.file + ":" + std::to_string(b.line)
+       + ". Keep the rest of the file unchanged. If it is not a real bug, return success=false.";
+    return s;
+}
+
+// Status of a bug after a fix attempt that was not accepted by the agents.
+std::pair<std::string, std::string> rejectedStatus(const FixResult& r) {
+    if (r.verification.ran && !r.verification.confirmed) return {"not_verified", "Verifier: " + r.verification.reason};
+    if (r.review.ran && !r.review.approved) return {"rejected_by_reviewer", "Reviewer: " + r.review.comment};
+    return {"not_fixed", r.failure_reason.empty() ? "kein verwertbarer Fix" : r.failure_reason};
+}
+
+} // namespace
+
 int WebPipeline::runWithHooks(const WebPipelineOptions& options, const PipelineHooks& hooks) {
     const std::string& targetPath = options.targetPath;
-    const std::set<std::string>& languages = hooks.languages;
+    const RunLimits& lim = runLimits();
+    RunReport& rr = RunReport::instance();
+    rr.setPipeline(options.pipeline);
+    rr.setMode(std::string("Setup + Checks (je einmal, mit Zeitlimit)") + (lim.aiReview ? " + AI-Review" : "")
+               + " -> Fix-Loop (Debugger/Reviewer/Verifier) mit Mini-Verifikation");
+    auto updateStack = [&]() {
+        if (!hooks.extendReport) return;
+        json extra = json::object();
+        hooks.extendReport(extra);
+        if (extra.contains("stack")) rr.setStack(extra["stack"]);
+    };
+    updateStack();
 
-    std::vector<SetupStep> setup = hooks.setup();
+    // ================= Phase 1: setup, every step once =================
+    banner("PHASE 1/5: SETUP (einmal, " + std::to_string(lim.setupTimeout) + " s/Schritt, Budget "
+           + std::to_string(lim.setupBudget) + " s)");
+    rr.phaseStart("1 Setup");
+    RunReport::forceFailPoint("setup");
+    const std::vector<SetupStep> setup = hooks.setup();
+    rr.phaseEnd("1 Setup");
     WebEnvironmentManager::printSummary(setup);
+    WebEnvironmentManager::printSetupProblems(setup);
+    rr.setSetup(setup);
 
-    std::vector<SetupStep> checks = hooks.check("");
+    std::vector<EnvIssue> environment;
+    for (const auto& s : setup) {
+        if (!s.ok()) environment.push_back({"setup", s.name, BugCollector::toolOfStep(s.name), "",
+                                            WebEnvironmentManager::failureReason(s)});
+    }
+    rr.setEnvironment(environment);
+    RunControl::checkInterrupted();
+
+    // ================= Phase 2: checks, every check once =================
+    banner("PHASE 2/5: CHECKS (einmal, " + std::to_string(lim.checkTimeout) + " s/Check, Budget "
+           + std::to_string(lim.checkBudget) + " s)");
+    rr.phaseStart("2 Checks");
+    RunReport::forceFailPoint("checks");
+    const std::vector<SetupStep> checks = hooks.check("");
+    rr.phaseEnd("2 Checks");
     WebEnvironmentManager::printSummary(checks, "CHECK SUMMARY");
+    RunControl::checkInterrupted();
 
-    std::vector<SetupStep> allSteps = setup;
-    allSteps.insert(allSteps.end(), checks.begin(), checks.end());
-    std::string errorOutput = collectErrorOutput(allSteps);
+    // ================= Phase 3: collect everything for the fix loop =================
+    banner("PHASE 3/5: FEHLER SAMMELN + AI-REVIEW");
+    rr.phaseStart("3 Sammeln + AI-Review");
+    const std::string errorOutput = collectErrorOutput(checks);
+    const std::vector<CodeError> codeErrors = hooks.parseErrors(errorOutput);
 
     ChecklistReader reader;
-    auto checklist = reader.load();
+    const auto checklist = reader.load();
     ErrorMatcher matcher(checklist);
 
-    std::vector<std::string> detectedErrors = matchAll(matcher, errorOutput, languages);
-    std::vector<CodeError> codeErrors = hooks.parseErrors(errorOutput);
-
-    std::cout << "\n========== DETECTED ERRORS ==========\n";
-    if (detectedErrors.empty()) std::cout << "No known errors detected.\n";
-    for (const auto& e : detectedErrors) {
-        std::cout << "- " << e << " (" << ErrorCollector::difficultyOf(e) << ")"
-                  << (isEnvironmentError(e) ? " [environment]" : "") << "\n";
+    BugCollector::SetupProblem setupProblem = hooks.setupProblem;
+    if (!setupProblem) {
+        std::string failed;
+        for (const auto& s : setup) if (!s.ok()) failed += (failed.empty() ? "" : ", ") + s.name;
+        setupProblem = [failed](const CodeError&) { return failed.empty() ? std::string() : "Setup unvollständig: " + failed; };
     }
-    std::cout << "\nErrors with file and line: " << codeErrors.size() << "\n";
-    for (size_t i = 0; i < codeErrors.size() && i < 20; ++i) {
-        std::cout << "  " << codeErrors[i].file << ":" << codeErrors[i].line;
-        if (!codeErrors[i].component.empty()) {
-            std::cout << "  [" << codeErrors[i].component << " / " << codeErrors[i].tool << "]";
+    Collected collected = BugCollector::collect(targetPath, checks, codeErrors, matcher, setupProblem);
+    environment.insert(environment.end(), collected.environment.begin(), collected.environment.end());
+    rr.setChecks(collected.checks, checks);
+    rr.setEnvironment(environment);
+    std::vector<Bug> bugs = collected.bugs;
+
+    std::cout << "Check-Fehler mit Datei+Zeile: " << bugs.size() << " (Duplikate entfernt: " << collected.duplicates << ")\n";
+    for (const auto& b : bugs) std::cout << "  " << b.file << ":" << b.line << "  [" << b.tool << "] " << b.category << "\n";
+    std::cout << "Umgebungsprobleme (nicht im Fix-Loop): " << environment.size() << "\n";
+    for (const auto& e : environment) std::cout << "  - [" << e.kind << "] " << e.where << ": " << utf8_safe_truncate(e.reason, 160) << "\n";
+
+    OpenAIClient fixClient;
+
+    // AI review of the source code: also finds bugs when the checks report nothing
+    json aiInfo = json::object();
+    if (!lim.aiReview) {
+        aiInfo = {{"status", "aus (--no-ai-review)"}};
+    } else if (static_cast<int>(bugs.size()) >= lim.maxBugs) {
+        aiInfo = {{"status", "übersprungen"}, {"reason", "--max-bugs (" + std::to_string(lim.maxBugs) + ") ist durch Check-Fehler bereits erreicht"}};
+    } else {
+        const AiReview::Selection selection = AiReview::select(targetPath, lim.maxFiles);
+        const std::vector<AiReview::Batch> batches = AiReview::batches(targetPath, selection, lim.batchTokens);
+        std::cout << "\nAI-Review: " << selection.files.size() << " von " << selection.candidates << " Dateien, "
+                  << batches.size() << " Batch(es) (max. " << lim.batchTokens << " Tokens)\n";
+
+        std::set<std::string> known;
+        for (const auto& b : bugs) known.insert(b.file + ":" + std::to_string(b.line));
+        for (const auto& e : environment) known.insert(e.where);
+
+        int findings = 0, failedBatches = 0;
+        json batchInfo = json::array();
+        for (size_t i = 0; i < batches.size(); ++i) {
+            RunControl::checkInterrupted();
+            const int remaining = lim.maxBugs - static_cast<int>(bugs.size());
+            if (remaining <= 0) break;
+            const auto& batch = batches[i];
+            std::cout << "  Batch " << (i + 1) << "/" << batches.size() << ": " << batch.files.size() << " Datei(en)";
+            if (!batch.context.empty()) std::cout << " + " << batch.context.size() << " Test(s) als Kontext";
+            std::cout << " (~" << batch.bytes / 4 << " Tokens)\n";
+
+            const LlmResponse resp = fixClient.review_code(
+                AiReview::instructions(), AiReview::requestText(targetPath, batch, options.fixDescription, std::min(remaining, 10)));
+            RunControl::checkInterrupted();
+            if (!resp.ok) {
+                ++failedBatches;
+                std::cout << "    -> Fehler: " << resp.error << "\n";
+                batchInfo.push_back({{"files", batch.files}, {"error", resp.error}});
+                continue;
+            }
+            int added = 0;
+            for (Bug& b : AiReview::parseFindings(resp.text, batch, targetPath, std::min(remaining, 10))) {
+                if (!known.insert(b.file + ":" + std::to_string(b.line)).second) continue;   // already found by a check
+                std::cout << "    -> " << b.file << ":" << b.line << "  [" << b.severity << "] " << b.category << "\n";
+                bugs.push_back(b);
+                ++added;
+            }
+            findings += added;
+            batchInfo.push_back({{"files", batch.files}, {"context", batch.context}, {"findings", added}});
         }
-        std::cout << "\n";
+        aiInfo = {{"status", failedBatches == static_cast<int>(batches.size()) && !batches.empty() ? "fehlgeschlagen" : "ok"},
+                  {"files", selection.files.size()}, {"candidates", selection.candidates},
+                  {"batches", batches.size()}, {"failed_batches", failedBatches}, {"findings", findings},
+                  {"reviewed_files", selection.files}, {"batch_details", batchInfo}};
     }
-    std::cout << "=====================================\n\n";
+    rr.setAiReview(aiInfo);
 
-    // Fehler-/Fix-Abschnitte des Reports (docs/PLAN_REPORT_REDESIGN.md)
+    for (size_t i = 0; i < bugs.size(); ++i) {
+        bugs[i].id = static_cast<int>(i) + 1;
+        if (static_cast<int>(i) >= lim.maxBugs) bugs[i].statusReason = "nicht bearbeitet: Limit --max-bugs (" + std::to_string(lim.maxBugs) + ")";
+    }
+    rr.setBugs(bugs);
+    rr.phaseEnd("3 Sammeln + AI-Review");
+
+    // ================= Phase 4: fix loop, no full re-checks =================
+    banner("PHASE 4/5: FIX-LOOP (" + std::to_string(std::min<size_t>(bugs.size(), static_cast<size_t>(lim.maxBugs)))
+           + " Bug(s), max. " + std::to_string(lim.maxIterations) + " Iterationen)");
+    rr.phaseStart("4 Fix-Loop");
+    RunReport::forceFailPoint("fix");
+
     const PdfExportConfig reportConfig = options.pdf ? options.pdf->config() : PdfReportExporter::loadConfig(targetPath);
     FixReportBuilder fixReport(targetPath, reportConfig.contextLines, reportConfig.language);
     fixReport.setPipeline(LlmProvider::pipelineEnabled());
-    fixReport.setDescriber([&](const std::string& name) {
-        ErrorInfo info;
-        const std::vector<std::string> keywords = keywordsOf(name, checklist);
-        const CodeError* hit = nullptr;
-        for (const auto& e : codeErrors) {
-            const std::string msg = toLower(e.message);
-            const bool match = std::any_of(keywords.begin(), keywords.end(),
-                                           [&](const std::string& k) { return msg.find(k) != std::string::npos; });
-            if (!match) continue;
-            if (!hit) hit = &e;
-            if (e.file == hit->file && std::find(info.lines.begin(), info.lines.end(), e.line) == info.lines.end())
-                info.lines.push_back(e.line);
-        }
-        if (!hit) {
-            // no message names the error: the first located error of the step that does
-            const std::vector<std::string> files = filesForError(name, codeErrors, checklist, errorOutput);
-            for (const auto& e : codeErrors) {
-                if (!files.empty() && e.file == files.front()) { hit = &e; info.lines.push_back(e.line); break; }
-            }
-        }
-        if (hit) {
-            info.file = hit->file;
-            info.severity = hit->severity;
-            info.tool = hit->tool.empty() ? hit->step : hit->tool;
-            if (!hit->component.empty() && !hit->tool.empty()) info.tool += " (" + hit->component + ")";
-            info.language = LanguageDetector::languageOf(hit->file);
-        }
-        info.message = FixReportBuilder::excerptMessage(errorOutput, keywords, info.file, 14,
-                                                        fs::absolute(targetPath).lexically_normal().string() + "/");
-        return info;
-    });
-    fixReport.observe(detectedErrors);
-    const nlohmann::json reportMeta = {
+    std::map<std::string, ErrorInfo> infos;
+    fixReport.setDescriber([&](const std::string& key) { return infos[key]; });
+    const json reportMeta = {
         {"project", fs::path(targetPath).lexically_normal().filename().string()},
         {"target", targetPath},
         {"fix_description", options.fixDescription},
-        {"languages", [&] { std::string l; for (const auto& x : languages) l += (l.empty() ? "" : ", ") + x; return l; }()},
         {"run_id", options.pdf ? options.pdf->runId() : std::string()},
         {"models", OpenAIClient::describeModels()}
     };
 
-    bool allStepsOk = std::all_of(allSteps.begin(), allSteps.end(), [](const SetupStep& s) { return s.ok(); });
-    if (detectedErrors.empty() && allStepsOk) {
-        std::cout << "No errors found: setup, static analysis, build and runtime checks passed.\n";
-        if (!options.jsonOutFile.empty()) {
-            json report;
-            report["target"] = targetPath;
-            report["languages"] = std::vector<std::string>(languages.begin(), languages.end());
-            report["steps"] = json::array();
-            for (const auto& s : allSteps) {
-                report["steps"].push_back({{"name", s.name}, {"command", s.command}, {"exit_code", s.result.exit_code}});
-            }
-            report["detected_errors"] = json::array();
-            if (hooks.extendReport) hooks.extendReport(report);
-            fixReport.finalize({});
-            report["fix_report"] = fixReport.toJson(reportMeta);
-            std::ofstream(options.jsonOutFile) << report.dump(2);
-            std::cout << "JSON Report gespeichert: " << options.jsonOutFile << "\n";
-            if (options.pdf) options.pdf->exportJson(report.dump(2), options.jsonOutFile);
-        }
-        return 0;
-    }
-
-    std::vector<std::string> giveUp;
-    std::vector<std::string> fixedErrors;
+    const std::string checklistRaw = reader.loadRaw();
     FileCollector collector;
-
-    // name of the PDF when no --json-out file exists, and counter of the fix iterations
+    CodeChanger changer(targetPath);
     const std::string pdfName = fs::path(targetPath).lexically_normal().filename().string() + "_report";
     int pdfIteration = 0;
 
-    if (!detectedErrors.empty()) {
-        OpenAIClient fixClient;
-        std::string checklistRaw = reader.loadRaw();
+    for (auto& bug : bugs) {
+        if (bug.id > lim.maxBugs) break;
+        RunControl::checkInterrupted();
 
-        const int MAX_ROUNDS = 20;
-        const int MAX_ITER = 5;
+        const std::string key = "B" + std::to_string(bug.id) + " " + bug.category;
+        ErrorInfo info;
+        info.file = bug.file;
+        info.lines = {bug.line};
+        info.language = LanguageDetector::languageOf(bug.file);
+        info.tool = bug.source == "ai_review" ? "AI-Review" : bug.tool;
+        info.severity = bug.severity;
+        info.message = bug.message;
+        infos[key] = info;
+        const int reportId = fixReport.beginError(key);
 
-        auto redetect = [&](const std::string& changedFile) {
-            checks = hooks.check(changedFile);
-            allSteps = setup;
-            allSteps.insert(allSteps.end(), checks.begin(), checks.end());
-            errorOutput = collectErrorOutput(allSteps);
-            codeErrors = hooks.parseErrors(errorOutput);
-            detectedErrors = matchAll(matcher, errorOutput, languages);
-        };
+        std::cout << "\n[B" << bug.id << "] " << bug.category << "  " << bug.file << ":" << bug.line << "  ("
+                  << (bug.source == "ai_review" ? "AI-Review" : "Check " + bug.tool) << ")\n";
 
-        auto isGivenUp = [&](const std::string& e) {
-            return std::find(giveUp.begin(), giveUp.end(), e) != giveUp.end();
-        };
+        std::vector<std::string> history;
+        std::string status = "not_fixed", reason;
+        for (int attempt = 1; attempt <= lim.maxIterations; ++attempt) {
+            RunControl::checkInterrupted();
+            bug.iterations = attempt;
+            std::cout << "  Iteration " << attempt << "/" << lim.maxIterations << "\n";
 
-        int round = 0;
-        while (round < MAX_ROUNDS) {
-            std::string current;
-            for (const auto& e : detectedErrors) {
-                if (!isGivenUp(e)) { current = e; break; }
+            FixContext context;
+            if (hooks.context) context = hooks.context(bug.category, {bug.file}, codeErrors);
+            // The file of the bug always goes in completely (a shortened file would come back
+            // shortened); related files only while the request stays below the limit.
+            constexpr size_t MAX_SOURCE = 80000, MAX_TARGET = 150000;
+            const std::string targetCode = collector.readSourceCode((fs::path(targetPath) / bug.file).string());
+            if (targetCode.size() > MAX_TARGET) {
+                status = "not_fixed";
+                reason = "Datei zu groß für einen vollständigen Fix (" + std::to_string(targetCode.size() / 1024) + " KB)";
+                std::cout << "  -> " << reason << "\n";
+                break;
             }
-            if (current.empty()) break;
+            std::stringstream source;
+            source << "===== FILE: " << bug.file << " =====\n" << targetCode << "\n\n";
+            for (const auto& f : context.files) {
+                if (f == bug.file) continue;
+                const std::string code = collector.readSourceCode((fs::path(targetPath) / f).string());
+                if (source.str().size() + code.size() > MAX_SOURCE) continue;
+                source << "===== FILE: " << f << " =====\n" << code << "\n\n";
+            }
 
-            if (isEnvironmentError(current)) {
-                std::cout << "[ENVIRONMENT] " << current
-                          << " is a setup/environment problem, not a code bug. Skipping fix attempts.\n";
-                fixReport.skipError(current, fixReport.tr("Setup-/Umgebungsproblem, kein Code-Fehler - kein Fix-Versuch.",
-                                                          "Setup/environment problem, not a code bug - no fix attempt."));
-                giveUp.push_back(current);
+            FixRequest req;
+            req.error_name = bug.category;
+            req.error_output = bugRequestText(bug, errorOutput);
+            req.language = LanguageDetector::languageOf(bug.file);
+            req.source_code = source.str();
+            req.checklist = checklistRaw;
+            req.cross_context = context.note;
+            req.explanation_language = reportConfig.language == "en" ? "English" : "German";
+            req.previous_attempts = history;
+
+            FixResult res = fixClient.fix_code(req);
+            RunControl::checkInterrupted();
+            if (!res.success || res.fixed_code.empty()) {
+                fixReport.addAttempt(reportId, attempt, res, "", false, false, {}, {});
+                std::tie(status, reason) = rejectedStatus(res);
+                std::cout << "  -> " << status << ": " << utf8_safe_truncate(reason, 200) << "\n";
+                history.push_back(FixHistory::describeAttempt(attempt, res.file_path, res.explanation.fix,
+                                                              "not applied: " + reason, ""));
                 continue;
             }
 
-            std::string cause = environmentCause(current, checklist, errorOutput);
-            if (!cause.empty()) {
-                std::cout << "[ROOT CAUSE] " << current << " is caused by " << cause
-                          << " (same step), which is an environment problem. Skipping fix attempts.\n";
-                fixReport.skipError(current, fixReport.tr("Folgefehler des Umgebungsproblems ", "Caused by the environment problem ")
-                                             + cause + fixReport.tr(" (gleicher Schritt) - kein Fix-Versuch.", " (same step) - no fix attempt."));
-                giveUp.push_back(current);
-                continue;
-            }
-
-            std::vector<std::string> relevantFiles = filesForError(current, codeErrors, checklist, errorOutput);
-            if (relevantFiles.empty()) {
-                std::cout << "No source file found in the output for " << current << ", skipping.\n";
-                fixReport.skipError(current, fixReport.tr("Keine Quelldatei in der Ausgabe gefunden - kein Fix-Versuch.",
-                                                          "No source file found in the output - no fix attempt."));
-                giveUp.push_back(current);
-                continue;
-            }
-
-            round++;
-            bool fixed = false;
-            const int reportId = fixReport.beginError(current);
-
-            std::vector<std::string> keywords = keywordsOf(current, checklist);
-
-            for (int attempt = 1; attempt <= MAX_ITER; ++attempt) {
-                std::cout << "Attempt " << attempt << "/" << MAX_ITER << " for error: " << current
-                          << " (difficulty: " << ErrorCollector::difficultyOf(current) << ")\n";
-                std::cout << "  Files sent to the AI:";
-                for (const auto& f : relevantFiles) std::cout << " " << f;
-                std::cout << "\n";
-
-                // Additional context (fullstack projects): code under test and related
-                // files of the components on the other side of a boundary, appended after
-                // the files that contain the error.
-                FixContext context;
-                if (hooks.context) context = hooks.context(current, relevantFiles, codeErrors);
-                std::vector<std::string> requestFiles = relevantFiles;
-                for (const auto& f : context.files) {
-                    if (std::find(requestFiles.begin(), requestFiles.end(), f) == requestFiles.end()) {
-                        requestFiles.push_back(f);
-                    }
-                }
-                if (requestFiles.size() > relevantFiles.size()) {
-                    std::cout << "  Additional context files:";
-                    for (size_t i = relevantFiles.size(); i < requestFiles.size(); ++i) std::cout << " " << requestFiles[i];
-                    std::cout << "\n";
-                }
-
-                std::stringstream source;
-                for (const auto& f : requestFiles) {
-                    source << "===== FILE: " << f << " =====\n";
-                    source << collector.readSourceCode((fs::path(targetPath) / f).string()) << "\n\n";
-                }
-
-                FixRequest req;
-                req.error_name = current;
-                req.error_output = relevantOutput(errorOutput, relevantFiles, keywords);
-                req.language = LanguageDetector::languageOf(relevantFiles.front());
-                req.source_code = limit(source.str(), 80000);
-                req.checklist = checklistRaw;
-                req.cross_context = context.note;
-                req.explanation_language = reportConfig.language == "en" ? "English" : "German";
-
-                FixResult res = fixClient.fix_code(req);
-                if (!res.success || res.fixed_code.empty()) {
+            // guard before writing: an incomplete answer must never replace the file
+            {
+                fs::path proposed = fs::path(res.file_path);
+                if (proposed.is_relative()) proposed = fs::path(targetPath) / proposed;
+                std::ifstream in(proposed, std::ios::binary);
+                std::stringstream current;
+                current << in.rdbuf();
+                const std::string rejected = rejectFix(current.str(), res.fixed_code);
+                if (!rejected.empty()) {
+                    res.success = false;
+                    res.failure_reason = rejected;
                     fixReport.addAttempt(reportId, attempt, res, "", false, false, {}, {});
+                    status = "not_fixed";
+                    reason = rejected;
+                    std::cout << "  -> " << rejected << "\n";
+                    history.push_back(FixHistory::describeAttempt(attempt, res.file_path, res.explanation.fix,
+                        "rejected by the tool: " + rejected + ". Return the COMPLETE file content, no placeholders", ""));
                     continue;
                 }
-
-                CodeChanger changer(targetPath);
-                try {
-                    changer.apply_fix(res);
-                    std::cout << "  -> fix applied to " << res.file_path << "\n";
-                } catch (const std::exception& e) {
-                    std::cerr << "  -> could not apply fix: " << e.what() << "\n";
-                    fixReport.addAttempt(reportId, attempt, res, "", false, false, {}, {}, e.what());
-                    continue;
-                }
-
-                redetect(res.file_path);
-                bool gone = std::find(detectedErrors.begin(), detectedErrors.end(), current) == detectedErrors.end();
-                std::vector<std::string> failedChecks;
-                for (const auto& step : allSteps) {
-                    if (!step.ok()) failedChecks.push_back(step.name);
-                }
-                fixReport.addAttempt(reportId, attempt, res, changer.previousContent(), true, gone, detectedErrors, failedChecks);
-                fixReport.observe(detectedErrors, reportId);
-
-                // optional PDF of the state after this fix iteration (pdf_export.per_iteration)
-                if (options.pdf && options.pdf->config().perIteration) {
-                    options.pdf->exportIteration(++pdfIteration, {
-                        {"iteration", pdfIteration}, {"error", current}, {"attempt", attempt},
-                        {"file_path", res.file_path}, {"error_fixed", gone},
-                        {"remaining_errors", detectedErrors}, {"fixed_code", res.fixed_code},
-                        {"error_output", limit(errorOutput, 20000)}
-                    }, options.jsonOutFile, pdfName);
-                }
-                if (gone) {
-                    std::cout << "  -> fixed. Remaining errors: " << detectedErrors.size() << "\n";
-                    fixedErrors.push_back(current);
-                    fixed = true;
-                    break;
-                }
-                relevantFiles = filesForError(current, codeErrors, checklist, errorOutput);
-                if (relevantFiles.empty()) break;
-                std::cout << "  -> error still present, retrying\n";
             }
 
-            fixReport.finishError(reportId, fixed);
-            if (!fixed) {
-                std::cerr << "Could not fix error: " << current << "\n";
-                giveUp.push_back(current);
+            try {
+                changer.apply_fix(res);
+            } catch (const std::exception& e) {
+                fixReport.addAttempt(reportId, attempt, res, "", false, false, {}, {}, e.what());
+                status = "not_fixed";
+                reason = std::string("Fix konnte nicht geschrieben werden: ") + e.what();
+                std::cout << "  -> " << reason << "\n";
+                continue;
             }
+
+            // mini verification of the changed file only (no setup, no full checks)
+            std::string changed = res.file_path;
+            if (fs::path(changed).is_absolute()) changed = fs::path(changed).lexically_relative(targetPath).generic_string();
+            const MiniCheck mini = miniVerify(targetPath, changed);
+            const std::string verifiedBy = res.verification.ran ? "Verifier bestätigt" : "ohne Verifier (Einzelmodell)";
+            if (mini.ran && !mini.ok) {
+                const std::string original = changer.previousContent();
+                changer.revert();
+                reason = mini.name + " fehlgeschlagen, Fix zurückgenommen: " + FixHistory::errorExcerpt(mini.output, 4);
+                fixReport.addAttempt(reportId, attempt, res, original, true, false, {}, {mini.name}, "", reason);
+                status = "not_verified";
+                std::cout << "  -> " << mini.name << " FEHLGESCHLAGEN, Fix zurückgenommen\n";
+                history.push_back(FixHistory::describeAttempt(attempt, changed, res.explanation.fix,
+                                                              "reverted: " + mini.name + " failed", mini.output));
+                continue;
+            }
+
+            fixReport.addAttempt(reportId, attempt, res, changer.previousContent(), true, true, {}, {});
+            // nothing could check the fix (no file check for this file / language version, no
+            // Verifier in single-model mode): it stays applied, but it is not called "fixed"
+            const bool verified = mini.ran || res.verification.ran;
+            status = verified ? "fixed" : "not_verified";
+            reason = "Iteration " + std::to_string(attempt) + ": " + (mini.ran ? mini.name + " ok, " : mini.name + ", ") + verifiedBy
+                   + (verified ? "" : " - angewendet, aber nicht verifiziert (Diff prüfen)");
+            bug.verification = verified ? (mini.ran ? mini.name + " ok + " : "") + verifiedBy : "keine (" + mini.name + ", kein Verifier)";
+            bug.diff = unified_diff(changer.previousContent(), res.fixed_code, changed);
+            std::cout << "  -> " << (verified ? "gefixt" : "angewendet, NICHT verifiziert") << " (" << bug.verification << ")\n";
+
+            if (options.pdf && options.pdf->config().perIteration) {
+                options.pdf->exportIteration(++pdfIteration, {
+                    {"iteration", pdfIteration}, {"bug", bug.id}, {"attempt", attempt}, {"file_path", changed},
+                    {"category", bug.category}, {"fixed_code", res.fixed_code}
+                }, options.jsonOutFile, pdfName);
+            }
+            break;
         }
 
-        if (detectedErrors.empty()) std::cout << "\nAll errors fixed.\n";
-        else std::cout << "\nFinished. " << giveUp.size() << " error(s) could not be fixed.\n";
-    }
-
-    json report;
-    report["target"] = targetPath;
-    report["fix_description"] = options.fixDescription;
-    report["languages"] = std::vector<std::string>(languages.begin(), languages.end());
-    report["steps"] = json::array();
-    for (const auto& s : allSteps) {
-        report["steps"].push_back({
-            {"name", s.name}, {"command", s.command}, {"exit_code", s.result.exit_code},
-            {"output", limit(s.result.output, s.ok() ? 1000 : 6000)}
-        });
-    }
-    report["detected_errors"] = detectedErrors;
-    report["fixed_errors"] = fixedErrors;
-    report["errors_with_location"] = json::array();
-    std::set<std::string> reportFiles;
-    for (size_t i = 0; i < codeErrors.size() && i < 50; ++i) {
-        json entry = {
-            {"file", codeErrors[i].file}, {"line", codeErrors[i].line}, {"message", codeErrors[i].message}
-        };
-        if (!codeErrors[i].tool.empty()) {
-            entry["column"] = codeErrors[i].column;
-            entry["severity"] = codeErrors[i].severity;
-            entry["tool"] = codeErrors[i].tool;
-            entry["service"] = codeErrors[i].service;
-            entry["component"] = codeErrors[i].component;
+        bug.status = status;
+        bug.statusReason = reason;
+        if (status == "fixed") fixReport.finishError(reportId, true, reason);
+        else if (!bug.diff.empty()) fixReport.setStatus(reportId, status, reason);   // applied, not verified
+        else {
+            fixReport.finishError(reportId, false);
+            fixReport.setStatus(reportId, status, reason);
         }
-        report["errors_with_location"].push_back(entry);
-        if (reportFiles.size() < 5) reportFiles.insert(codeErrors[i].file);
+        rr.setBugs(bugs);
+        rr.setFixReport(fixReport.toJson(reportMeta));
     }
-    std::string sourceCode;
-    for (const auto& f : reportFiles) {
-        sourceCode += "===== FILE: " + f + " =====\n" + collector.readSourceCode((fs::path(targetPath) / f).string()) + "\n\n";
-    }
-    report["source_code"] = limit(sourceCode, 60000);
-    if (hooks.extendReport) hooks.extendReport(report);
+    rr.phaseEnd("4 Fix-Loop");
 
-    fixReport.finalize(detectedErrors);
-    const json fixReportJson = fixReport.toJson(reportMeta);
+    // ================= Phase 5: report =================
+    updateStack();
+    rr.setFixReport(fixReport.toJson(reportMeta));
+    rr.write();
 
-    // The written report also has the fix sections; the request to the model below does not
-    // (they would only repeat the code it gets anyway).
-    auto writeJson = [&]() {
-        json written = report;
-        written["fix_report"] = fixReportJson;
-        if (!options.jsonOutFile.empty()) {
-            std::ofstream out(options.jsonOutFile);
-            out << written.dump(2);
-            std::cout << "JSON Report gespeichert: " << options.jsonOutFile << "\n";
+    // Optional AI summary of the report (existing analysis + checklist learning); never fatal
+    if (!bugs.empty()) {
+        RunControl::checkInterrupted();
+        std::cout << "\n=== AI-Zusammenfassung des Reports ===\n";
+        json brief = RunReport::instance().toJson();
+        brief.erase("fix_report");
+        brief.erase("setup");
+        OpenAIResult r = fixClient.debug_report(brief.dump(-1, ' ', false, json::error_handler_t::replace));
+        if (r.http_status >= 200 && r.http_status < 300 && !r.text.empty()) {
+            std::cout << r.text << "\n";
+            for (const auto& entry : reader.appendFromAiAnalysis(r.text, checklist)) {
+                std::cout << "New Checklist Entry: " << entry << "\n";
+            }
+            rr.setAiAnalysis(r.text);
+            rr.write();
+        } else {
+            std::cout << "(keine AI-Zusammenfassung: HTTP " << r.http_status << ")\n";
         }
-        // PDF next to the JSON (or into the configured folder); never aborts the run
-        if (options.pdf) options.pdf->exportJson(written.dump(2), options.jsonOutFile, pdfName);
-    };
-    writeJson();
-
-    std::cout << "\n╔════════════════════════════════════════╗\n";
-    std::cout << "║      OPENAI ANALYSE WIRD GESTARTET     ║\n";
-    std::cout << "╚════════════════════════════════════════╝\n\n";
-
-    OpenAIClient client;
-    OpenAIResult r = client.debug_report(report.dump());
-    if (r.http_status < 200 || r.http_status >= 300) {
-        std::cerr << "OpenAI HTTP " << r.http_status << "\n" << r.raw_json << "\n";
-        return 5;
     }
-
-    std::cout << "\n===== DEBUG REPORT (OpenAI) =====\n";
-    std::cout << (r.text.empty() ? r.raw_json : r.text) << "\n";
-    std::cout << "=================================\n";
-
-    for (const auto& entry : reader.appendFromAiAnalysis(r.text, checklist)) {
-        std::cout << "New Checklist Entry: " << entry << "\n";
-    }
-
-    report["ai_analysis"] = r.text;
-    writeJson();
     return 0;
 }

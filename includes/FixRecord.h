@@ -86,6 +86,10 @@ public:
 
     void finishError(int id, bool fixed, const std::string& reason = "") noexcept;
 
+    // Final status of a section other than fixed / not_fixed, e.g. "rejected_by_reviewer",
+    // "not_verified" (the PDF shows every status except "fixed" as not fixed).
+    void setStatus(int id, const std::string& status, const std::string& reason) noexcept;
+
     // An error the loop skipped without a fix attempt (environment problem, no file, ...).
     int skipError(const std::string& errorName, const std::string& reason) noexcept;
 

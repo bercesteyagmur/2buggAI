@@ -126,11 +126,12 @@ check "JSON report written"                  valid_json "$DIR/report.json"
 check "no PDF anywhere"                      no_pdfs
 check "no PDF log line"                      hasnt "PDF Report gespeichert"
 
-echo "== without --json-out nothing changes"
+echo "== without --json-out: PDF in the working directory"
 PROJECT_CONFIG="" run_case nojson
 check "run succeeds"                         test "$RC" -eq 0
 check "bug fixed"                            fixed
-check "no PDF anywhere"                      no_pdfs
+check "PDF named after the project"          is_pdf "$DIR/proj_report.pdf"
+check "combined PDF as well"                 is_pdf "$DIR/proj_report.combined.pdf"
 
 echo "== without --json-out but with --pdf-dir: PDF of the report"
 PROJECT_CONFIG="" run_case pdfdir --pdf-dir "$WORK/pdfdir/reports"
@@ -138,7 +139,7 @@ check "run succeeds"                         test "$RC" -eq 0
 check "PDF named after the project"          is_pdf "$DIR/reports/proj_report.pdf"
 check "contains the fix section"             pdf_has "$DIR/reports/proj_report.pdf" "(1. syntax_error in main.c) Tj"
 check "contains the final analysis"          pdf_has "$DIR/reports/proj_report.pdf" '$.ai_analysis'
-check "no JSON file was created"             bash -c "[ -z \"\$(find '$DIR' -name '*report*.json' -print -quit)\" ]"
+check "run report as Markdown + JSON"         bash -c "[ -s '$DIR/reports/proj_report.md' ] && [ -s '$DIR/reports/proj_report.json' ]"
 
 echo "== project config: <project>/.buggai.json pdf_export"
 PROJECT_CONFIG='{"pdf_export": {"combined": false, "per_iteration": true, "output_dir": "pdf-out"}}' \

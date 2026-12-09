@@ -343,7 +343,8 @@ nothing to install: the PDF is written by the tool itself (no Python, no PDF lib
 | `<name>.combined.pdf` | cover page plus every document of the run, each starting on a new page | at the end of the run |
 
 The PDFs are written next to the JSON file, or into `output_dir` / `--pdf-dir`. Without `--json-out` no
-JSON exists, so a PDF is only written when an output folder is set (`<project>_report.pdf`).
+JSON exists; the PDF is then named `<project>_report.pdf` and goes into the output folder, or into the
+current working directory when none is set.
 
 ### Report layout: what was wrong, why, and how it was fixed
 

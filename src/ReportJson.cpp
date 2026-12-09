@@ -1,4 +1,5 @@
 #include "ReportJson.h"
+#include "Utf8.h"
 #include <nlohmann/json.hpp>
 
 #include <string>
@@ -32,7 +33,7 @@ static std::string extract_block(const std::string& text,
     if (e == std::string::npos) e = text.size();
 
     std::string block = text.substr(s, e - s);
-    if (block.size() > maxChars) block.resize(maxChars);
+    if (block.size() > maxChars) block = utf8_safe_truncate(block, maxChars);
     return block;
 }
 
@@ -40,8 +41,7 @@ static std::string extract_block(const std::string& text,
 static std::string truncate_middle(const std::string& s, size_t maxBytes = 200000) {
     if (s.size() <= maxBytes) return s;
 
-    size_t keep = maxBytes / 2;
-    return s.substr(0, keep) + "\n...<truncated>...\n" + s.substr(s.size() - keep);
+    return utf8_head_tail(s, maxBytes, "\n...<truncated>...\n");
 }
 
 std::string make_report_json(
@@ -79,7 +79,7 @@ std::string make_report_json(
         bool truncated = false;
         
         if (content.size() > max_size) {
-            content = content.substr(0, max_size) + "\n...<source truncated>...";
+            content = utf8_safe_truncate(content, max_size) + "\n...<source truncated>...";
             truncated = true;
         }
         
@@ -170,5 +170,5 @@ std::string make_report_json(
     }
 
 
-    return j.dump(2);
+    return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 }

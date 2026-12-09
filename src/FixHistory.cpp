@@ -1,4 +1,5 @@
 #include "FixHistory.h"
+#include "Utf8.h"
 
 #include <algorithm>
 #include <cctype>
@@ -29,7 +30,7 @@ std::string trim(const std::string& s) {
 }
 
 std::string clip(const std::string& s, size_t max) {
-    return s.size() <= max ? s : s.substr(0, max) + " ...";
+    return s.size() <= max ? s : utf8_safe_truncate(s, max) + " ...";
 }
 
 std::string baseName(const std::string& path) {

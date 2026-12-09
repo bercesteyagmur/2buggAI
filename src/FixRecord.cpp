@@ -1,4 +1,5 @@
 #include "FixRecord.h"
+#include "Utf8.h"
 #include "ErrorCollector.h"
 #include "LanguageDetector.h"
 #include "PdfReportExporter.h"
@@ -86,7 +87,7 @@ std::string FixReportBuilder::excerptMessage(const std::string& output, const st
                     line.erase(pos, stripPrefix.size());
                 }
             }
-            if (line.size() > MAX_MESSAGE_LINE) line = line.substr(0, MAX_MESSAGE_LINE) + " ...";
+            if (line.size() > MAX_MESSAGE_LINE) line = utf8_safe_truncate(line, MAX_MESSAGE_LINE) + " ...";
             lines.push_back(std::move(line));
         }
     }
@@ -362,6 +363,13 @@ void FixReportBuilder::finishError(int id, bool fixed, const std::string& reason
         logFailure("finishError", &e);
     } catch (...) {
         logFailure("finishError", nullptr);
+    }
+}
+
+void FixReportBuilder::setStatus(int id, const std::string& status, const std::string& reason) noexcept {
+    if (FixRecord* r = find(id)) {
+        r->status = status;
+        if (!reason.empty()) r->statusReason = reason;
     }
 }
 

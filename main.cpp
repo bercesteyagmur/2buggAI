@@ -30,6 +30,8 @@
 #include "DependencyManager.h"
 #include "EnvironmentManager.h"
 #include "WebEnvironmentManager.h"
+#include "RunControl.h"
+#include "RunReport.h"
 #include "WebPipeline.h"
 #include "StackDetector.h"
 #include "StackPipeline.h"
@@ -43,6 +45,8 @@ int main(int argc, char** argv) {
     try {
         ArgumentParser parser;
         parser.parse(argc, argv);
+        WebEnvironmentManager::setAutoInstall(parser.isAutoInstallUsed());
+        runLimits() = parser.getLimits();
         LlmProvider::validateEnvironment();  // Pipeline: fehlende Keys/Modelle sofort melden
 
         if (parser.isVerbose()) {
@@ -71,6 +75,14 @@ int main(int argc, char** argv) {
         if (parser.isPdfPerIteration()) pdfConfig.perIteration = true;
         if (!parser.getPdfDir().empty()) pdfConfig.outputDir = parser.getPdfDir();
         PdfReportExporter pdfExporter(pdfConfig);
+
+        // Report of the run: filled while the run goes on and ALWAYS written at the end, also
+        // after an exception or Ctrl+C (partial report), while the PDF exporter still exists.
+        RunControl::installSignalHandlers();
+        RunReport& runReport = RunReport::instance();
+        runReport.begin(targetPath, parser.getFixDescription(), parser.getJsonOutFile(), &pdfExporter);
+
+        auto analyse = [&]() -> int {
         const std::string pdfName = fs::path(targetPath).lexically_normal().filename().string() + "_report";
         int pdfIteration = 0;
 
@@ -187,6 +199,7 @@ int main(int argc, char** argv) {
         std::string program;
         bool canRunProgram = false;
         bool buildFailed = false;  // the compiler / build tool produced no program
+        bool dependenciesMissing = false;  // Python: the one installation try failed
         std::string detectedLanguage = "unknown";
         std::string cmd;
 
@@ -240,43 +253,39 @@ int main(int argc, char** argv) {
 
             if (detectedLanguage == "python") {
 
-                EnvironmentManager::ensurePipInstalled();
-
-                if (!EnvironmentManager::createVirtualEnv(targetPath)) {
-
-                    std::cerr << "Failed to create virtual environment\n";
-
-                    return 1;
-                }
-
                 std::cout << "Detected Python project\n";
 
-                // install requirements immediately
-                RunResult installRes = EnvironmentManager::installRequirements(targetPath);
+                // Setup: one try. What fails is reported once and the debugging continues
+                // (with the system python3 if there is no virtualenv).
+                std::vector<SetupStep> setupSteps;
+                const bool havePip = EnvironmentManager::ensurePipInstalled();
+                const bool haveVenv = havePip && EnvironmentManager::createVirtualEnv(targetPath);
+                if (!haveVenv) {
+                    SetupStep venv;
+                    venv.name = "python: virtualenv";
+                    venv.command = "python3 -m venv";
+                    venv.result.exit_code = 1;
+                    venv.result.output = havePip ? "python3 -m venv failed (python3-venv is missing)\n"
+                                                 : "pip is not installed (python3-pip is missing)\n";
+                    setupSteps.push_back(venv);
+                } else {
+                    SetupStep pip;
+                    pip.name = "python: pip install";
+                    pip.command = "pip install";
+                    pip.result = EnvironmentManager::installRequirements(targetPath);
+                    setupSteps.push_back(pip);
 
-                if (installRes.exit_code != 0) {
-
-                    std::cerr << "Failed to install requirements\n";
-                    std::cerr << installRes.output<< "\n";
-
-                    bool repaired =DependencyManager::removeBrokenRequirement(targetPath,installRes.output);
-
-                    if (repaired) {
-                        std::cout << "Broken dependency removed\n";
-                        std::cout << "Retrying dependency installation...\n";
-                        installRes =EnvironmentManager::installRequirements(targetPath);
-                        std::cout << installRes.output<< "\n";
-                    }
-
-                    if (installRes.exit_code != 0) {
-                        std::cerr << "Dependency installation still failed\n";
-                        std::cout << "Trying import-based dependency detection...\n";
-
-                        // Run import-based detection NOW, before executing the program
-                        auto detectedPkgs = DependencyManager::detectPythonImports(targetPath);
-                        DependencyManager::installPythonPackages(targetPath, detectedPkgs);
+                    if (!pip.ok() && WebEnvironmentManager::autoInstall()) {
+                        // --auto-install: repair a broken requirement and try once more
+                        if (DependencyManager::removeBrokenRequirement(targetPath, pip.result.output)) {
+                            std::cout << "Broken dependency removed, retrying dependency installation...\n";
+                            setupSteps.back().result = EnvironmentManager::installRequirements(targetPath);
+                        }
                     }
                 }
+                WebEnvironmentManager::printSetupProblems(setupSteps);
+                dependenciesMissing = std::any_of(setupSteps.begin(), setupSteps.end(),
+                                                  [](const SetupStep& s) { return !s.ok(); });
 
                 std::string entryFile;
                 // If the project contains multiple Python files, we first look for common entry point names such as main.py, app.py, or run.py
@@ -325,6 +334,7 @@ int main(int argc, char** argv) {
                 }
 
                 program = EnvironmentManager::getPythonExecutable(targetPath);
+                if (!fs::exists(program)) program = "python3";   // no virtualenv: system interpreter
 
                 if (std::filesystem::path(entryFile).filename()== "manage.py") {
                     passArgs.push_back("runserver");
@@ -601,7 +611,13 @@ int main(int argc, char** argv) {
 
         if (detectedLanguage == "python") {
 
-            if (error_output.find("No module named")
+            if (error_output.find("No module named") != std::string::npos
+                && !WebEnvironmentManager::autoInstall()) {
+                // one try only: the setup already reported what is missing
+                std::cout << "\n[SETUP] A Python module is missing (see the setup message above); "
+                             "not installing it now. Start with --auto-install to let the tool install it.\n";
+            }
+            else if (error_output.find("No module named")
                 != std::string::npos) {
 
                 std::cout << "\nMissing Python dependency detected\n";
@@ -764,8 +780,8 @@ int main(int argc, char** argv) {
         std::string checkListRaw = reader.loadRaw();
 
         const int MAX_ROUNDS   = 20;  // global budget against endless loops
-        const int MAX_ITER     = 5;   // attempts per single error
-        const int MAX_ATTEMPTS = 15;  // with attempts that made progress (each one earns one more)
+        const int MAX_ITER     = runLimits().maxIterations;   // attempts per single error (--max-iterations)
+        const int MAX_ATTEMPTS = 3 * MAX_ITER;  // with attempts that made progress (each one earns one more)
 
         bool lastBuildFailed = buildFailed;  // state of the last build, kept by redetect()
 
@@ -865,8 +881,19 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            // The dependencies could not be installed (reported once after the setup): a
+            // missing module is not a code bug, the model would only invent workarounds.
+            if (dependenciesMissing && current == "import_error") {
+                std::cout << "Skipping " << current << ": the Python dependencies could not be installed (see setup message)\n";
+                fixReport.skipError(current, fixReport.tr(
+                    "Abhängigkeiten konnten nicht installiert werden (Setup) - kein Code-Fix-Versuch.",
+                    "Dependencies could not be installed (setup) - no fix attempt."));
+                giveUp.push_back(current);
+                continue;
+            }
+
             // venv special case: a syntax error inside an installed package
-            // can never be fixed by retrying — reinstall and skip.
+            // can never be fixed by retrying — reinstall (--auto-install only) and skip.
             if (current == "syntax_error_python") {
                 const std::string pipExe = EnvironmentManager::getPipExecutable(targetPath);
                 const std::string pipSuffix = "/bin/pip";
@@ -876,6 +903,13 @@ int main(int argc, char** argv) {
 
                 if (!venvRoot.empty() && error_output.find(venvRoot) != std::string::npos) {
                     std::cout << "Syntax error detected inside installed package (venv), skipping retries.\n";
+                    if (!WebEnvironmentManager::autoInstall()) {
+                        fixReport.skipError(current, fixReport.tr(
+                            "Syntaxfehler in einem installierten Paket (venv) - kein Code-Fix, Paket neu installieren (--auto-install).",
+                            "Syntax error inside an installed package (venv) - no code fix, reinstall the package (--auto-install)."));
+                        giveUp.push_back(current);
+                        continue;
+                    }
                     std::cout << "Attempting to reinstall correct package...\n";
 
                     std::string marker = "site-packages/";
@@ -1142,6 +1176,20 @@ int main(int argc, char** argv) {
             }
         }
 
+        // run report (Markdown, and the JSON when there is no --json-out); the files of this
+        // path are written below as before
+        {
+            nlohmann::json legacyJson = nlohmann::json::parse(report, nullptr, false);
+            if (legacyJson.is_object()) {
+                legacyJson["detected_errors"] = detectedErrors;
+                legacyJson["fix_report"] = fixReportJson;
+            } else {
+                legacyJson = {{"raw_report", report}};
+            }
+            runReport.setPipeline("legacy (" + language + ")");
+            runReport.setLegacy(legacyJson, !parser.getJsonOutFile().empty());
+        }
+
         // Optional: JSON in Datei schreiben
         if (!parser.getJsonOutFile().empty()) {
             try {
@@ -1154,10 +1202,10 @@ int main(int argc, char** argv) {
                 final_json["fix_report"] = fixReportJson;
 
             std::ofstream out(parser.getJsonOutFile());
-            out << final_json.dump(2);
+            out << final_json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
             out.close();
             std::cout << "JSON Report gespeichert: " << parser.getJsonOutFile() << "\n\n";
-            pdfExporter.exportJson(final_json.dump(2), parser.getJsonOutFile(), pdfName);
+            pdfExporter.exportJson(final_json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace), parser.getJsonOutFile(), pdfName);
             } catch (const std::exception& e) {
                 // Fallback: Wenn Parse fehlschlägt, speichere original
                 std::ofstream out(parser.getJsonOutFile());
@@ -1167,7 +1215,7 @@ int main(int argc, char** argv) {
                 pdfExporter.exportJson(report, parser.getJsonOutFile(), pdfName);
             }
         } else {
-            // kein --json-out: PDF nur, wenn ein Ausgabeordner konfiguriert ist
+            // kein --json-out: PDF in den Ausgabeordner oder ins Arbeitsverzeichnis
             nlohmann::ordered_json pdf_json = nlohmann::ordered_json::parse(report, nullptr, false);
             if (pdf_json.is_object()) {
                 pdf_json["detected_errors"] = detectedErrors;
@@ -1207,15 +1255,15 @@ int main(int argc, char** argv) {
                     final_json["ai_analysis"] = r.text;  // Markdown-Text vom AI
 
                     std::ofstream out(parser.getJsonOutFile());
-                    out << final_json.dump(2);
+                    out << final_json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
                     out.close();
                     std::cout << "Final JSON Report aktualisiert: " << parser.getJsonOutFile() << "\n";
-                    pdfExporter.exportJson(final_json.dump(2), parser.getJsonOutFile(), pdfName);
+                    pdfExporter.exportJson(final_json.dump(2, ' ', false, nlohmann::json::error_handler_t::replace), parser.getJsonOutFile(), pdfName);
                 } catch (...) {
                     // Ignore - JSON wurde schon vorher gespeichert
                 }
-            } else if (!pdfConfig.outputDir.empty()) {
-                // kein --json-out, aber PDF-Ordner: Report inklusive AI-Analyse als PDF
+            } else {
+                // kein --json-out: Report inklusive AI-Analyse als PDF (PDF-Ordner oder Arbeitsverzeichnis)
                 nlohmann::ordered_json final_json = nlohmann::ordered_json::parse(report, nullptr, false);
                 if (final_json.is_object()) {
                     final_json["detected_errors"] = detectedErrors;
@@ -1230,8 +1278,33 @@ int main(int argc, char** argv) {
 
         std::cerr << "OpenAI HTTP " << r.http_status << "\n" << r.raw_json << "\n";
         return 5;
+        };   // analyse
+
+        int rc = 2;
+        bool aborted = false;
+        try {
+            rc = analyse();
+        } catch (const Interrupted& i) {
+            std::cerr << "\n[ABBRUCH] " << i.reason << " - schreibe Teil-Report\n";
+            runReport.fail(i.reason, "interrupted");
+            aborted = true;
+            rc = 130;
+        } catch (const std::exception& e) {
+            std::cerr << "Error: " << e.what() << " - schreibe Teil-Report\n";
+            runReport.fail(e.what());
+            aborted = true;
+            rc = 2;
+        } catch (...) {
+            std::cerr << "Error: unbekannter Fehler - schreibe Teil-Report\n";
+            runReport.fail("unbekannter Fehler");
+            aborted = true;
+            rc = 2;
+        }
+        if (aborted || !runReport.written()) runReport.write();
+        return rc;
 
     } catch (const std::exception& e) {
+        // before the analysis started (arguments, path): nothing to report yet
         std::cerr << "Error: " << e.what() << "\n";
         return 2;
     }

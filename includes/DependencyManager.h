@@ -22,6 +22,9 @@ public:
 
     static bool installPythonPackages(const std::string& projectPath,const std::vector<std::string>& packages);
 
+    // pip package of an import name (cv2 -> opencv-python, PIL -> pillow, ...)
+    static std::string pipPackageName(const std::string& importName);
+
     static bool removeBrokenRequirement(const std::string& projectPath,const std::string& pipOutput);
 
     static std::string findRequirementsTxt(const std::string& projectPath);

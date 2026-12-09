@@ -4,6 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <filesystem>
+#include "RunControl.h"
 
 class ArgumentParser {
     private: 
@@ -15,6 +16,8 @@ class ArgumentParser {
         bool useGdb{false};
         bool useValgrind{false};
         bool runtimeChecks{false};
+        RunLimits limits;                // --setup-timeout, --check-budget, --max-files, ...
+        bool autoInstall{false};         // --auto-install: setup may install missing tools (apt, NodeSource)
         std::string stackMode{"auto"};   // auto | fullstack | legacy
         bool noPdf{false};               // --no-pdf
         bool noPdfCombined{false};       // --no-pdf-combined
@@ -37,6 +40,8 @@ class ArgumentParser {
     bool isVerbose() const;
     std::vector<std::string>& getFileExtensions();
     bool isGdbUsed() const;
+    bool isAutoInstallUsed() const;
+    const RunLimits& getLimits() const { return limits; }
     bool isValgrindUsed() const;
     bool isRuntimeUsed() const;
     std::string getStackMode() const;

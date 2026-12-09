@@ -83,6 +83,10 @@ public:
     OpenAIResult debug_report(const std::string& report_json) const;
     FixResult fix_code(const FixRequest& req) const;
 
+    // AI review of source files (see AiReview): system prompt + request text, answered by
+    // the Debugger model (pipeline) or the single model. Never throws.
+    LlmResponse review_code(const std::string& system_prompt, const std::string& request) const;
+
     // Provider/model per role for the report header, e.g. {"mode": "pipeline",
     // "debugger": "gemini/gemini-2.5-pro", ...}. Never contains keys; never throws.
     static nlohmann::json describeModels();
@@ -92,6 +96,7 @@ private:
     FixResult fix_code_pipeline(const FixRequest& req) const;
 
     LlmProvider report_;     // debug_report (LLM_* / OPENAI_*)
+    LlmProvider auditor_;    // review_code: Debugger model (pipeline) or the single model
     LlmProvider fixer_;      // fix_code ohne Pipeline (LLM_* / OPENAI_*)
 
     bool pipeline_ = false;  // Debugger -> Reviewer -> Verifier

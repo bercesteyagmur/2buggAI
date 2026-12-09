@@ -601,14 +601,20 @@ TEST_CASE("pdf: output folder, per-iteration PDFs and their order in the combine
     CHECK(has(combined, "\"error\": \"linker_error\""));
 }
 
-TEST_CASE("pdf: without a JSON file a PDF is only written into a configured folder") {
+TEST_CASE("pdf: without a JSON file the PDF goes into the output folder or the working directory") {
     TempProject p;
     Quiet quiet;
     {
-        PdfReportExporter exporter;                                     // no output_dir
-        CHECK(!exporter.exportJson("{}", "", "proj_report"));
-        CHECK(!exporter.finish());
-        CHECK(exporter.writtenFiles().empty());
+        const fs::path previous = fs::current_path();
+        fs::create_directories(p.path() + "/cwd");
+        fs::current_path(p.path() + "/cwd");
+        {
+            PdfReportExporter exporter;                                 // no output_dir
+            CHECK(exporter.exportJson("{}", "", "proj_report"));
+        }
+        fs::current_path(previous);
+        CHECK(isPdfFile(p.path() + "/cwd/proj_report.pdf"));
+        CHECK(isPdfFile(p.path() + "/cwd/proj_report.combined.pdf"));
     }
     {
         PdfExportConfig config;

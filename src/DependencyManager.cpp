@@ -246,6 +246,45 @@ std::vector<std::string>DependencyManager::detectPythonImports(const std::string
     return std::vector<std::string>(packages.begin(),packages.end());
 }
 
+// import name -> pip package name
+std::string DependencyManager::pipPackageName(const std::string& pkg) {
+    if (pkg == "cv2")                          return "opencv-python";
+    if (pkg == "PIL")                          return "pillow";
+    if (pkg == "sklearn")                      return "scikit-learn";
+    if (pkg == "faiss")                        return "faiss-cpu";
+    if (pkg == "skimage")                      return "scikit-image";
+    if (pkg == "bs4")                          return "beautifulsoup4";
+    if (pkg == "yaml")                         return "pyyaml";
+    if (pkg == "dotenv")                       return "python-dotenv";
+    if (pkg == "environ")                      return "django-environ";
+    if (pkg == "Crypto")                       return "pycryptodome";
+    if (pkg == "gi")                           return "PyGObject";
+    if (pkg == "wx")                           return "wxPython";
+    if (pkg == "factory")                      return "factory-boy";
+    if (pkg == "rest_framework")               return "djangorestframework";
+    if (pkg == "django_filters")               return "django-filter";
+    if (pkg == "simple_history")               return "django-simple-history";
+    if (pkg == "webpack_loader")               return "django-webpack-loader";
+    if (pkg == "smart_selects")                return "django-smart-selects";
+    if (pkg == "mapbox_location_field")        return "django-mapbox-location-field";
+    if (pkg == "admin_auto_filters")           return "django-admin-autocomplete-filter";
+    if (pkg == "admin_numeric_filter")         return "django-admin-numeric-filter";
+    if (pkg == "django_admin_listfilter_dropdown") return "django-admin-listfilter-dropdown";
+    if (pkg == "computed_property")            return "django-computed-property";
+    if (pkg == "easy_select2")                 return "django-easy-select2";
+    if (pkg == "admin_interface")              return "django-admin-interface";
+    if (pkg == "colorfield")                   return "django-colorfield";
+    if (pkg == "corsheaders")                  return "django-cors-headers";
+    if (pkg == "storages")                     return "django-storages";
+    if (pkg == "crispy_forms")                 return "django-crispy-forms";
+    if (pkg == "allauth")                      return "django-allauth";
+    if (pkg == "guardian")                     return "django-guardian";
+    if (pkg == "taggit")                       return "django-taggit";
+    if (pkg == "mptt")                         return "django-mptt";
+    if (pkg == "celery")                       return "celery";
+    return pkg;
+}
+
 bool DependencyManager::installPythonPackages(const std::string& projectPath,const std::vector<std::string>& packages) {
 
     if (packages.empty()) {
@@ -257,51 +296,13 @@ bool DependencyManager::installPythonPackages(const std::string& projectPath,con
 
     std::string pip = EnvironmentManager::getPipExecutable(projectPath);
 
-    // import name -> pip package name mapping
-    auto mapPackage = [](std::string pkg) -> std::string {
-        if (pkg == "cv2")                          return "opencv-python";
-        if (pkg == "PIL")                          return "pillow";
-        if (pkg == "sklearn")                      return "scikit-learn";
-        if (pkg == "faiss")                        return "faiss-cpu";
-        if (pkg == "skimage")                      return "scikit-image";
-        if (pkg == "bs4")                          return "beautifulsoup4";
-        if (pkg == "yaml")                         return "pyyaml";
-        if (pkg == "dotenv")                       return "python-dotenv";
-        if (pkg == "environ")                      return "django-environ";
-        if (pkg == "Crypto")                       return "pycryptodome";
-        if (pkg == "gi")                           return "PyGObject";
-        if (pkg == "wx")                           return "wxPython";
-        if (pkg == "factory")                      return "factory-boy";
-        if (pkg == "rest_framework")               return "djangorestframework";
-        if (pkg == "django_filters")               return "django-filter";
-        if (pkg == "simple_history")               return "django-simple-history";
-        if (pkg == "webpack_loader")               return "django-webpack-loader";
-        if (pkg == "smart_selects")                return "django-smart-selects";
-        if (pkg == "mapbox_location_field")        return "django-mapbox-location-field";
-        if (pkg == "admin_auto_filters")           return "django-admin-autocomplete-filter";
-        if (pkg == "admin_numeric_filter")         return "django-admin-numeric-filter";
-        if (pkg == "django_admin_listfilter_dropdown") return "django-admin-listfilter-dropdown";
-        if (pkg == "computed_property")            return "django-computed-property";
-        if (pkg == "easy_select2")                 return "django-easy-select2";
-        if (pkg == "admin_interface")              return "django-admin-interface";
-        if (pkg == "colorfield")                   return "django-colorfield";
-        if (pkg == "corsheaders")                  return "django-cors-headers";
-        if (pkg == "storages")                     return "django-storages";
-        if (pkg == "crispy_forms")                 return "django-crispy-forms";
-        if (pkg == "allauth")                      return "django-allauth";
-        if (pkg == "guardian")                     return "django-guardian";
-        if (pkg == "taggit")                       return "django-taggit";
-        if (pkg == "mptt")                         return "django-mptt";
-        if (pkg == "celery")                       return "celery";
-        return pkg;
-    };
 
     std::cout << "Installing detected Python packages...\n";
 
     // Install each package separately so one failure does not block the rest
     bool allOk = true;
     for (auto pkg : packages) {
-        std::string mapped = mapPackage(pkg);
+        std::string mapped = pipPackageName(pkg);
         std::string cmd = pip + " install " + mapped;
         std::cout << "PIP COMMAND: " << cmd << "\n";
         int result = system(cmd.c_str());

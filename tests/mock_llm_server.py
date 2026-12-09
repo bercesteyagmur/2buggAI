@@ -20,6 +20,8 @@ lock = threading.Lock()
 
 
 def role_of(system_prompt):
+    if "Senior Code Auditor" in system_prompt:
+        return "auditor"
     if "Senior Code Reviewer" in system_prompt:
         return "reviewer"
     if "final Verifier" in system_prompt:
@@ -180,8 +182,26 @@ def report_fix(user_prompt):
     return "```json\n" + json.dumps(body) + "\n```"
 
 
+def auditor_answer(scenario, user_prompt):
+    """AI-Review des Quellcodes: im Szenario "fullstack" meldet es den slugify-Bug."""
+    reviewed = re.findall(r"^===== REVIEW: (.+) =====$", user_prompt, re.M)
+    bugs = []
+    if scenario == "fullstack" and "backend/app/utils.py" in reviewed:
+        bugs.append({"file": "backend/app/utils.py", "line": 3, "severity": "medium", "category": "logic_error",
+                     "description": "slugify joins the words with '_', the docstring and the API promise '-'.",
+                     "proposed_fix": "--- a/backend/app/utils.py\n+++ b/backend/app/utils.py\n@@ -3 +3 @@\n"
+                                     "-    return title.strip().lower().replace(\" \", \"_\")\n"
+                                     "+    return title.strip().lower().replace(\" \", \"-\")\n"})
+        # a finding in a context file and one in an unknown file must be dropped by the tool
+        bugs.append({"file": "backend/tests/test_utils.py", "line": 1, "description": "context only"})
+        bugs.append({"file": "nowhere.py", "line": 1, "description": "unknown file"})
+    return 200, chat_response(json.dumps({"bugs": bugs}))
+
+
 def answer(scenario, role, n, user_prompt):
     """Liefert (http_status, body_dict)."""
+    if role == "auditor":
+        return auditor_answer(scenario, user_prompt)
     if role == "report":
         if scenario == "report":
             return 200, chat_response("## Summary\nZwei von drei Fehlern wurden behoben.\n\n"
@@ -280,6 +300,7 @@ class Handler(BaseHTTPRequestHandler):
                     "revision": "REVIEW OF YOUR PREVIOUS FIX" in user_prompt,
                     "error": (re.search(r"^Error name: (.*)$", user_prompt, re.M) or [None, None])[1],
                     "files": [p for p, _ in request_files(user_prompt)],
+                    "reviewed": re.findall(r"^===== REVIEW: (.+) =====$", user_prompt, re.M),
                     "cross": "===== CROSS-COMPONENT CONTEXT =====" in user_prompt,
                     "prompt_chars": len(user_prompt),
                     "first_file": next((p for p, _ in request_files(user_prompt)), None)

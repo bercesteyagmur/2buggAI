@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <nlohmann/json.hpp>
 
 // Ein Anbieter mit OpenAI-kompatiblem Chat-Completions-Endpoint
 // (OpenAI, Gemini, Claude oder ein beliebiger LLM_ENDPOINT).
@@ -43,6 +44,10 @@ public:
     LlmResponse chat(const std::string& system_prompt,
                      const std::string& user_prompt,
                      int max_tokens) const;
+
+    // API calls and tokens of this run: {calls, failed, prompt_tokens, completion_tokens,
+    // total_tokens, by_role: {"<role> <provider/model>": {...}}}
+    static nlohmann::json usageJson();
 
     const std::string& role() const { return role_; }
     std::string label() const { return cfg_.provider + "/" + cfg_.model; }

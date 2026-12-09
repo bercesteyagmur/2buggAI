@@ -77,6 +77,16 @@ bool CodeChanger::apply_fix(FixResult fix_result){
 
     outFile << fix_result.fixed_code;
     outFile.close();
+    lastPath_ = fullPath.string();
 
+    return true;
+}
+
+bool CodeChanger::revert() {
+    if (lastPath_.empty()) return false;
+    std::ofstream out(lastPath_, std::ios::trunc);
+    if (!out.is_open()) return false;
+    out << previous_;
+    lastPath_.clear();
     return true;
 }

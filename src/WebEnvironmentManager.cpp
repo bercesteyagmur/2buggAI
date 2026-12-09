@@ -1,5 +1,8 @@
 #include "WebEnvironmentManager.h"
+#include "Utf8.h"
 #include "ShellQuote.h"
+#include "RunControl.h"
+#include <chrono>
 
 #include <nlohmann/json.hpp>
 
@@ -41,6 +44,22 @@ static int firstMajorVersion(const std::string& constraint, int fallback) {
     return fallback;
 }
 
+static bool g_autoInstall = false;
+
+void WebEnvironmentManager::setAutoInstall(bool enabled) { g_autoInstall = enabled; }
+bool WebEnvironmentManager::autoInstall() { return g_autoInstall; }
+
+SetupStep SetupStep::skippedStep(const std::string& name, const std::string& command, const std::string& reason) {
+    std::cout << "\n--- " << name << " ---\n[SKIPPED] " << reason << "\n";
+    SetupStep step;
+    step.name = name;
+    step.command = command;
+    step.skipped = true;
+    step.skipReason = reason;
+    step.result.exit_code = -1;
+    return step;
+}
+
 static bool isSafeName(const std::string& s) {
     return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) {
         return std::isalnum(c) || c == '_' || c == '-';
@@ -78,7 +97,7 @@ SetupStep WebEnvironmentManager::prepareTestDatabase(const std::string& projectP
         std::ofstream(database).close();
     }
 
-    return runStep(step.name, projectPath, "php artisan migrate:fresh --database=testing --force");
+    return runStep(step.name, projectPath, "php artisan migrate:fresh --database=testing --force", "check");
 }
 
 bool WebEnvironmentManager::commandExists(const std::string& command) {
@@ -92,6 +111,12 @@ bool WebEnvironmentManager::aptInstall(const std::vector<std::string>& packages)
     std::string list;
     for (const auto& p : packages) list += " " + p;
 
+    if (!g_autoInstall) {
+        std::cout << "[NOT INSTALLED] missing:" << list
+                  << " (automatic installation is off, start with --auto-install to install it)\n";
+        return false;
+    }
+
     std::cout << "Installing:" << list << "\n";
     std::string cmd = "sudo -n apt-get update -qq && sudo -n apt-get install -y" + list;
     return system(cmd.c_str()) == 0;
@@ -99,13 +124,24 @@ bool WebEnvironmentManager::aptInstall(const std::vector<std::string>& packages)
 
 SetupStep WebEnvironmentManager::runStep(const std::string& name,
                                          const std::string& projectPath,
-                                         const std::string& command) {
+                                         const std::string& command,
+                                         const std::string& phase) {
+    RunOptions options;
+    if (!phase.empty()) {
+        options.timeoutSec = phaseTimeout(phase);
+        options.nonInteractive = true;
+        if (options.timeoutSec == 0) {
+            return SetupStep::skippedStep(name, command, "Zeitbudget der Phase '" + phase + "' aufgebraucht");
+        }
+    }
     std::cout << "\n--- " << name << " ---\n$ " << command << "\n";
 
     SetupStep step;
     step.name = name;
     step.command = command;
-    step.result = run_capture("cd " + ShellQuote::quote(projectPath) + " && " + command);
+    const auto start = std::chrono::steady_clock::now();
+    step.result = run_process("cd " + ShellQuote::quote(projectPath) + " && " + command, options);
+    step.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return step;
 }
 
@@ -219,6 +255,12 @@ bool WebEnvironmentManager::ensureNode(const std::string& projectPath) {
         std::cout << "Node.js " << installed << " is too old, project needs " << required << "\n";
     }
 
+    if (!g_autoInstall) {
+        std::cout << "[NOT INSTALLED] Node.js " << required
+                  << " (automatic installation is off, start with --auto-install to install it)\n";
+        return false;
+    }
+
     std::cout << "Installing Node.js " << required << " from NodeSource...\n";
     if (!commandExists("curl")) aptInstall({"curl"});
 
@@ -229,6 +271,11 @@ bool WebEnvironmentManager::ensureNode(const std::string& projectPath) {
 
 bool WebEnvironmentManager::ensurePackageManager(const std::string& pm) {
     if (pm == "npm" || commandExists(pm)) return true;
+    if (!g_autoInstall) {
+        std::cout << "[NOT INSTALLED] " << pm
+                  << " (automatic installation is off, start with --auto-install to install it)\n";
+        return false;
+    }
 
     if (system("sudo -n corepack enable > /dev/null 2>&1") == 0 && commandExists(pm)) {
         return true;
@@ -365,6 +412,11 @@ bool WebEnvironmentManager::setupDatabase(const std::string& projectPath, const 
     return true;
 }
 
+// A setup step that was not run because a tool is missing.
+static SetupStep notRunStep(const std::string& name, const std::string& reason) {
+    return SetupStep::skippedStep(name, "(not run)", reason);
+}
+
 std::vector<SetupStep> WebEnvironmentManager::setupProject(const std::string& projectPath) {
     std::vector<SetupStep> steps;
     fs::path root(projectPath);
@@ -387,38 +439,45 @@ std::vector<SetupStep> WebEnvironmentManager::setupProject(const std::string& pr
         }
 
         if (!ensurePhp(projectPath, dbConnection) || !ensureComposer()) {
-            std::cerr << "Could not install PHP or composer\n";
+            std::cerr << "PHP, a PHP extension or composer is missing\n";
         }
 
-        if (isLaravel) {
-            SetupStep db;
-            db.name = "database (" + dbConnection + ")";
-            db.command = "automatic database setup";
-            db.result.exit_code = setupDatabase(projectPath, dbConnection) ? 0 : 1;
-            steps.push_back(db);
-        }
+        if (!commandExists("php") || !commandExists("composer")) {
+            // composer install cannot work: report it once instead of trying
+            steps.push_back(notRunStep("composer install", std::string(commandExists("php") ? "composer" : "php")
+                                       + " is not installed (command not found)"));
+        } else {
+            if (isLaravel) {
+                SetupStep db;
+                db.name = "database (" + dbConnection + ")";
+                db.command = "automatic database setup";
+                db.result.exit_code = setupDatabase(projectPath, dbConnection) ? 0 : 1;
+                steps.push_back(db);
+            }
 
-        steps.push_back(runStep("composer install", projectPath,
-                                "composer install --no-interaction --no-progress"));
+            steps.push_back(runStep("composer install", projectPath,
+                                    "composer install --no-interaction --no-progress", "setup"));
 
-        std::smatch m;
-        std::set<std::string> missing;
-        std::string output = steps.back().result.output;
-        std::regex missingExt("requires ext-([A-Za-z0-9_]+) .*it is missing from your system");
-        for (auto it = std::sregex_iterator(output.begin(), output.end(), missingExt); it != std::sregex_iterator(); ++it) {
-            std::string ext = (*it)[1];
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-            missing.insert("php-" + ext);
-        }
-        if (!steps.back().ok() && !missing.empty()
-            && aptInstall(std::vector<std::string>(missing.begin(), missing.end()))) {
-            steps.back() = runStep("composer install (retry)", projectPath,
-                                   "composer install --no-interaction --no-progress");
-        }
+            std::smatch m;
+            std::set<std::string> missing;
+            std::string output = steps.back().result.output;
+            std::regex missingExt("requires ext-([A-Za-z0-9_]+) .*it is missing from your system");
+            for (auto it = std::sregex_iterator(output.begin(), output.end(), missingExt); it != std::sregex_iterator(); ++it) {
+                std::string ext = (*it)[1];
+                std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                missing.insert("php-" + ext);
+            }
+            if (!steps.back().ok() && !missing.empty()
+                && aptInstall(std::vector<std::string>(missing.begin(), missing.end()))) {
+                // only with --auto-install: aptInstall returns false otherwise
+                steps.back() = runStep("composer install (retry)", projectPath,
+                                       "composer install --no-interaction --no-progress", "setup");
+            }
 
-        if (isLaravel && steps.back().ok()) {
-            steps.push_back(runStep("artisan key:generate", projectPath, "php artisan key:generate --force"));
-            steps.push_back(runStep("artisan migrate", projectPath, "php artisan migrate --force"));
+            if (isLaravel && steps.back().ok()) {
+                steps.push_back(runStep("artisan key:generate", projectPath, "php artisan key:generate --force", "setup"));
+                steps.push_back(runStep("artisan migrate", projectPath, "php artisan migrate --force", "setup"));
+            }
         }
     }
 
@@ -426,13 +485,18 @@ std::vector<SetupStep> WebEnvironmentManager::setupProject(const std::string& pr
         std::string pm = detectPackageManager(projectPath);
 
         if (!ensureNode(projectPath) || !ensurePackageManager(pm)) {
-            std::cerr << "Could not install Node.js or " << pm << "\n";
+            std::cerr << "Node.js or " << pm << " is missing or too old\n";
         }
 
         std::string install = pm + " install";
         if (pm == "npm" && fs::exists(root / "package-lock.json")) install = "npm ci";
 
-        steps.push_back(runStep(pm + " install", projectPath, install));
+        if (!commandExists("node") || !commandExists(pm)) {
+            steps.push_back(notRunStep(pm + " install", std::string(commandExists("node") ? pm : "node")
+                                       + " is not installed (command not found)"));
+        } else {
+            steps.push_back(runStep(pm + " install", projectPath, install, "setup"));
+        }
     }
 
     return steps;
@@ -498,7 +562,7 @@ SetupStep WebEnvironmentManager::smokeTest(const std::string& projectPath) {
         "if [ -f \"$LOG\" ]; then tail -c +$((START+1)) \"$LOG\" | head -c 30000; fi; "
         "exit $FAIL";
 
-    return runStep("runtime: HTTP smoke test", projectPath, "bash -c " + ShellQuote::quote(script));
+    return runStep("runtime: HTTP smoke test", projectPath, "bash -c " + ShellQuote::quote(script), "check");
 }
 
 std::vector<SetupStep> WebEnvironmentManager::runChecks(const std::string& projectPath, bool runtime) {
@@ -521,13 +585,13 @@ std::vector<SetupStep> WebEnvironmentManager::runChecks(const std::string& proje
 
         if (hasVendor && fs::exists(root / "vendor/bin/phpstan") && phpstanConfig) {
             steps.push_back(runStep("php: phpstan", projectPath,
-                "vendor/bin/phpstan analyse --no-progress --error-format=raw --memory-limit=2G"));
+                "vendor/bin/phpstan analyse --no-progress --error-format=raw --memory-limit=2G", "check"));
         } else {
             std::string lint =
                 "OUT=$(find . -name '*.php' -not -path './vendor/*' -not -path './node_modules/*' "
                 "-not -path './storage/*' -print0 | xargs -0 -n1 -P8 php -l 2>&1 "
                 "| grep -v '^No syntax errors detected'); echo \"$OUT\"; [ -z \"$OUT\" ]";
-            steps.push_back(runStep("php: syntax check (php -l)", projectPath, "bash -c " + ShellQuote::quote(lint)));
+            steps.push_back(runStep("php: syntax check (php -l)", projectPath, "bash -c " + ShellQuote::quote(lint), "check"));
         }
     }
 
@@ -537,12 +601,12 @@ std::vector<SetupStep> WebEnvironmentManager::runChecks(const std::string& proje
 
         std::string typeCheck = typeCheckCommand(projectPath);
         if (!typeCheck.empty()) {
-            steps.push_back(runStep("typescript: type check", projectPath, binPath + typeCheck));
+            steps.push_back(runStep("typescript: type check", projectPath, binPath + typeCheck, "check"));
         }
 
         json pkg = readJsonFile(projectPath + "/package.json");
         if (pkg.contains("scripts") && pkg["scripts"].contains("build")) {
-            steps.push_back(runStep("frontend: " + pm + " run build", projectPath, pm + " run build"));
+            steps.push_back(runStep("frontend: " + pm + " run build", projectPath, pm + " run build", "check"));
         }
     }
 
@@ -563,26 +627,77 @@ std::vector<SetupStep> WebEnvironmentManager::runChecks(const std::string& proje
             }
             steps.push_back(prepareTestDatabase(projectPath));
             steps.push_back(runStep("runtime: php tests", projectPath,
-                                    "timeout 900 env " + php + " artisan test --stop-on-failure"));
+                                    "env " + php + " artisan test --stop-on-failure", "check"));
         }
 
         std::string test = hasPackageJson && hasNodeModules ? testCommand(projectPath) : "";
         if (!test.empty()) {
             std::string pm = detectPackageManager(projectPath);
             steps.push_back(runStep("runtime: js tests", projectPath,
-                "NODE_OPTIONS=\"--enable-source-maps --stack-trace-limit=50\" timeout 900 " + pm + " run " + test));
+                "NODE_OPTIONS=\"--enable-source-maps --stack-trace-limit=50\" " + pm + " run " + test, "check"));
         }
     }
 
     return steps;
 }
 
+std::string WebEnvironmentManager::failureReason(const SetupStep& step) {
+    if (step.skipped) return step.skipReason;
+    const std::string& out = step.result.output;
+    const size_t timedOut = out.find("command timed out after ");
+    if (step.result.timed_out || timedOut != std::string::npos) {
+        std::smatch m;
+        static const std::regex seconds("command timed out after (\\d+) seconds");
+        const std::string tail = timedOut == std::string::npos ? "" : out.substr(timedOut, 64);
+        return std::regex_search(tail, m, seconds) ? "Zeitlimit erreicht (" + m[1].str() + " s), Prozessgruppe beendet"
+                                                   : "Zeitlimit erreicht, Prozessgruppe beendet";
+    }
+
+    // last line that names the problem, otherwise the last non-empty line
+    std::string lastError, lastLine;
+    std::istringstream lines(out);
+    for (std::string line; std::getline(lines, line);) {
+        line = trim(line);
+        if (line.empty()) continue;
+        lastLine = line;
+        std::string lower = line;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        if (lower.find("error") != std::string::npos || lower.find("not found") != std::string::npos
+            || lower.find("not installed") != std::string::npos || lower.find("missing") != std::string::npos) {
+            lastError = line;
+        }
+    }
+    std::string reason = !lastError.empty() ? lastError : !lastLine.empty() ? lastLine
+                         : "exit code " + std::to_string(step.result.exit_code);
+    if (reason.size() > 160) reason = utf8_safe_truncate(reason, 157) + "...";
+    return reason;
+}
+
+void WebEnvironmentManager::printSetupProblems(const std::vector<SetupStep>& steps) {
+    std::vector<const SetupStep*> failed;
+    for (const auto& s : steps) {
+        if (!s.ok()) failed.push_back(&s);
+    }
+    if (failed.empty()) return;
+
+    std::cout << "\n╔══════════════════════════════════════════════════════════╗\n";
+    std::cout << "║  SETUP UNVOLLSTÄNDIG - Projekt nicht ganz gebaut         ║\n";
+    std::cout << "╚══════════════════════════════════════════════════════════╝\n";
+    std::cout << "Was fehlt (einmal versucht, kein weiterer Versuch):\n";
+    for (const auto* s : failed) {
+        std::cout << "  ✗ " << s->name << ": " << failureReason(*s) << "\n";
+    }
+    std::cout << "Das Debugging läuft ohne diese Abhängigkeiten weiter; Prüfungen, die sie brauchen,\n"
+                 "werden übersprungen. Fehlende Tools selbst installieren oder mit --auto-install starten.\n\n";
+}
+
 void WebEnvironmentManager::printSummary(const std::vector<SetupStep>& steps, const std::string& title) {
     std::cout << "\n════════════════════════════════════════════════════════════\n";
     std::cout << title << "\n";
     for (const auto& s : steps) {
-        std::cout << "  " << (s.ok() ? "✓ " : "✗ ") << s.name;
-        if (!s.ok()) std::cout << "  (exit code " << s.result.exit_code << ")";
+        std::cout << "  " << (s.ok() ? "✓ " : s.skipped ? "– " : "✗ ") << s.name;
+        if (s.skipped) std::cout << "  (skipped: " << s.skipReason << ")";
+        else if (!s.ok()) std::cout << "  (exit code " << s.result.exit_code << ")";
         std::cout << "\n";
     }
     std::cout << "════════════════════════════════════════════════════════════\n";

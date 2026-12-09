@@ -62,8 +62,8 @@ public:
     // ---- hooks (never throw) ----
 
     // PDF for one JSON report. jsonPath is the JSON file that was written; when it is
-    // empty (no --json-out) a PDF is only written if an output folder is configured and
-    // is then named <fallbackName>.pdf. Returns true when a PDF was written.
+    // empty (no --json-out) the PDF is named <fallbackName>.pdf and goes into the output
+    // folder, or the current working directory. Returns true when a PDF was written.
     bool exportJson(const std::string& jsonText, const std::string& jsonPath,
                     const std::string& fallbackName = "report") noexcept;
 

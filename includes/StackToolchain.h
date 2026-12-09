@@ -33,8 +33,22 @@ public:
     // present (e.g. no pytest step without tests).
     std::vector<StackCommand> commandsFor(const StackComponent& component, const std::string& phase) const;
 
-    // Dependency installation for all components.
+    // Dependency installation for all components. Every command runs once (no retries,
+    // nothing installed system-wide). A component whose installation fails is remembered:
+    // its checks that need the dependencies (tests, type checks, linters with plugins)
+    // are skipped instead of producing follow-up errors for the fix loop.
     std::vector<SetupStep> setup();
+
+    // Components whose setup failed -> short reason, e.g. "pip failed (exit code 1)".
+    const std::map<std::string, std::string>& notBuilt() const { return notBuilt_; }
+
+    // Test runs (pytest, jest, vitest) are slow on large projects; off = only syntax,
+    // lint, type and SQL checks. On by default; the pipeline sets it from --runtime.
+    void setRunTests(bool enabled) { runTests_ = enabled; }
+
+    // Node component whose package.json "workspaces" (or pnpm-workspace.yaml) lists this
+    // component; its single install covers the member. nullptr if there is none.
+    const StackComponent* workspaceRootOf(const StackComponent& component) const;
 
     // Runs the checks. changedFile empty: all components. Otherwise only the component
     // that owns the file and every component that depends on it are re-run; the other
@@ -69,6 +83,8 @@ private:
     ProjectStack stack_;
     std::map<std::string, std::vector<SetupStep>> lastChecks_;   // component -> last check steps
     std::vector<std::string> skipped_;
+    std::map<std::string, std::string> notBuilt_;
+    bool runTests_ = true;
 };
 
 #endif //INC_2BUGGAI_STACKTOOLCHAIN_H

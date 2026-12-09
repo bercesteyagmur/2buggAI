@@ -1,4 +1,6 @@
 #include "LlmProvider.h"
+#include "Utf8.h"
+#include "RunControl.h"
 
 #include <algorithm>
 #include <cctype>
@@ -22,6 +24,11 @@ namespace {
 
 constexpr int MAX_HTTP_ATTEMPTS = 4;       // 1 Versuch + 3 Retries bei 429/5xx/Netzwerkfehler
 constexpr long HTTP_TIMEOUT_SEC = 180;     // Thinking-Modelle brauchen teils deutlich > 60s
+
+// Ctrl+C: abort a running request instead of waiting for the HTTP timeout
+int progress_cb(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    return RunControl::interrupted() ? 1 : 0;
+}
 
 size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* s = static_cast<std::string*>(userdata);
@@ -49,7 +56,7 @@ std::string stripTrailingSlash(std::string s) {
 }
 
 std::string truncate(const std::string& s, size_t max) {
-    return s.size() <= max ? s : s.substr(0, max) + " ...";
+    return s.size() <= max ? s : utf8_safe_truncate(s, max) + " ...";
 }
 
 // API-Key aus Texten entfernen, bevor sie geloggt werden
@@ -111,6 +118,25 @@ void printUsage() {
               << (total.prompt_tokens + total.completion_tokens) << "\n";
     std::cout << "=================================\n";
 }
+
+} // namespace
+
+nlohmann::json LlmProvider::usageJson() {
+    json byRole = json::object();
+    long calls = 0, failed = 0, in = 0, outTokens = 0;
+    for (const auto& [key, u] : usageTable()) {
+        byRole[key] = {{"calls", u.calls}, {"failed", u.failed}, {"prompt_tokens", u.prompt_tokens},
+                       {"completion_tokens", u.completion_tokens}};
+        calls += u.calls;
+        failed += u.failed;
+        in += u.prompt_tokens;
+        outTokens += u.completion_tokens;
+    }
+    return {{"calls", calls}, {"failed", failed}, {"prompt_tokens", in}, {"completion_tokens", outTokens},
+            {"total_tokens", in + outTokens}, {"by_role", byRole}};
+}
+
+namespace {
 
 std::map<std::string, Usage>& usageTable() {
     static std::map<std::string, Usage> table;
@@ -297,7 +323,7 @@ LlmResponse LlmProvider::chat(const std::string& system_prompt,
         {{"role", "user"},   {"content", user_prompt}}
     });
     req[cfg_.use_max_completion_tokens ? "max_completion_tokens" : "max_tokens"] = max_tokens;
-    const std::string payload = req.dump();
+    const std::string payload = req.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     const std::string auth = "Authorization: Bearer " + cfg_.api_key;
 
     std::string body;
@@ -320,6 +346,8 @@ LlmResponse LlmProvider::chat(const std::string& system_prompt,
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &body);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT,       HTTP_TIMEOUT_SEC);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS,    0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress_cb);
 
         CURLcode code = curl_easy_perform(curl);
         long status = 0;
@@ -346,7 +374,7 @@ LlmResponse LlmProvider::chat(const std::string& system_prompt,
 
         usage.failed++;
         out.error = reason;
-        if (attempt == MAX_HTTP_ATTEMPTS) return out;
+        if (attempt == MAX_HTTP_ATTEMPTS || RunControl::interrupted()) return out;
 
         long delay = 1L << (attempt - 1);  // 1s, 2s, 4s
         if (retry_after > 0) delay = std::min<long>(static_cast<long>(retry_after), 30);

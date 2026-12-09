@@ -352,3 +352,11 @@ java | jdbc_driver_not_loaded | detect_from_output | jdbc_driver_not_loaded
 java | missing_driver_registration | detect_from_output | missing_driver_registration
 
 java | environment_service_unreachable | detect_from_output | environment_service_unreachable
+
+python | package_installation_failure | detect_from_output | package_installation_failure
+
+python | package_not_found_error | detect_from_output | package_not_found_error
+
+python | packaging_error | detect_from_output | packaging_error
+
+python | invalid_email_format | detect_from_output | invalid_email_format

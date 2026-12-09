@@ -49,6 +49,18 @@ struct PipelineHooks {
 
     // Optional: add project-type specific data to the JSON report.
     std::function<void(nlohmann::json& report)> extendReport;
+
+    // Optional: why the dependencies of the code an error belongs to are missing (the setup
+    // of its component failed); empty when they are installed. Default: any failed setup step.
+    std::function<std::string(const CodeError& error)> setupProblem;
+};
+
+// Quick check of one changed file in the fix loop (no setup, no full checks).
+struct MiniCheck {
+    bool ran = false;     // false: no check for this file type / older local language version
+    bool ok = true;
+    std::string name;     // "python3 -m py_compile", "node --check", or why it did not run
+    std::string output;
 };
 
 class PdfReportExporter;
@@ -59,6 +71,7 @@ struct WebPipelineOptions {
     std::string jsonOutFile;
     bool runtime = false;
     PdfReportExporter* pdf = nullptr;   // optional: PDF export of the JSON report
+    std::string pipeline = "php_js";     // name in the report: fullstack | php_js
 };
 
 class WebPipeline {
@@ -82,6 +95,15 @@ public:
                                         const std::string& errorOutput);
 
     static bool isEnvironmentError(const std::string& errorName);
+
+    // .py: python3 -m py_compile (only when the local Python is at least the required one),
+    // .js/.mjs/.cjs: node --check; other files: not run (the Verifier decides).
+    static MiniCheck miniVerify(const std::string& projectRoot, const std::string& relativeFile);
+
+    // Why a proposed file content must not be written (empty: it may): it deletes a large part
+    // of the file, or it contains placeholders ("# ... rest of the code", "// existing code")
+    // or the truncation marker instead of the real code (an incomplete answer of the model).
+    static std::string rejectFix(const std::string& original, const std::string& fixed);
 };
 
 #endif //INC_2BUGGAI_WEBPIPELINE_H

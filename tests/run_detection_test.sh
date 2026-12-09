@@ -33,7 +33,7 @@ run_case() {
     DIR="$WORK/$name"
     OUT="$(cd "$DIR" && env -i PATH="$PATH" HOME="$HOME" \
         OPENAI_API_KEY=sk-fake-openai-987654 OPENAI_MODEL=mock-legacy OPENAI_BASE_URL=$BASE/$scenario/legacy \
-        timeout 600 "$BUGGY" --path "$DIR/$target" --fix "fix all errors" --run-timeout 60 \
+        timeout 600 "$BUGGY" --path "$DIR/$target" --fix "fix all errors" --run-timeout 60 --max-iterations 5 \
             --json-out "$DIR/out/report.json" "$@" 2>&1)"
     RC=$?
     printf '%s\n' "$OUT" > "$WORK/$name.log"
@@ -169,7 +169,7 @@ printf '#include <iostream>\nint main() {\n    std::cout << "hi";\n    return 0\
 DIR="$WORK/relative"
 OUT="$(cd "$DIR" && env -i PATH="$PATH" HOME="$HOME" \
     OPENAI_API_KEY=sk-fake-openai-987654 OPENAI_MODEL=mock-legacy OPENAI_BASE_URL=$BASE/relative/legacy \
-    timeout 600 "$BUGGY" proj "fix all errors" --no-pdf 2>&1)"
+    timeout 600 "$BUGGY" proj "fix all errors" --no-pdf --max-iterations 5 2>&1)"
 RC=$?
 printf '%s\n' "$OUT" > "$WORK/relative.log"
 check "run succeeds"                               test "$RC" -eq 0

@@ -78,7 +78,7 @@ run_case() {
         BUGGAI_CLAUDE_ENDPOINT=$BASE/$S/claude/v1/chat/completions \
         BUGGAI_OPENAI_ENDPOINT=$BASE/$S/openai/v1/chat/completions \
         OPENAI_BASE_URL=$BASE/$S/legacy \
-        timeout 600 "$BUGGY" --path "$DIR/proj" --fix "fix all errors" --json-out "$DIR/out/report.json" "$@" 2>&1)"
+        timeout 600 "$BUGGY" --path "$DIR/proj" --fix "fix all errors" --max-iterations 5 --json-out "$DIR/out/report.json" "$@" 2>&1)"
     RC=$?
     printf '%s\n' "$OUT" > "$WORK/$name.log"
     TXT="$WORK/$name.txt"

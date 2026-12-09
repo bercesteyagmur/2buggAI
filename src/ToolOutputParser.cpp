@@ -1,4 +1,5 @@
 #include "ToolOutputParser.h"
+#include "Utf8.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -36,7 +37,7 @@ CodeError makeError(const std::string& file, int line, int column,
     e.file = file;
     e.line = line;
     e.column = column;
-    e.message = message.size() > MAX_MESSAGE ? message.substr(0, MAX_MESSAGE) : message;
+    e.message = utf8_safe_truncate(message, MAX_MESSAGE);
     e.severity = severity;
     return e;
 }

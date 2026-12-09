@@ -1,6 +1,8 @@
 #include "EnvironmentManager.h"
 #include "ProcessRunner.h"
 #include "ShellQuote.h"
+#include "WebEnvironmentManager.h"   // autoInstall()
+#include "RunControl.h"
 #include <filesystem>
 #include <cstdlib>
 #include <iostream>
@@ -44,6 +46,10 @@ bool EnvironmentManager::ensurePipInstalled() {
     // Django, Flask, NumPy, Pandas, etc.
     // sudo -n: never wait for a password (a run without a terminal would hang). With
     // passwordless sudo pip is installed, otherwise the user gets the command to run.
+    if (!WebEnvironmentManager::autoInstall()) {
+        std::cout << "[NOT INSTALLED] pip (automatic installation is off, start with --auto-install)\n";
+        return false;
+    }
     std::cout << "Installing pip...\n";
 
     if (system("sudo -n apt-get install -y python3-pip > /dev/null 2>&1") == 0) return true;
@@ -75,6 +81,12 @@ bool EnvironmentManager::createVirtualEnv(
     std::error_code ec;
     fs::remove_all(venvPath, ec);
 
+    if (!WebEnvironmentManager::autoInstall()) {
+        std::cout << "[NOT INSTALLED] python3 -m venv failed (python3-venv missing?); "
+                     "automatic installation is off, start with --auto-install\n";
+        return false;
+    }
+
     // Missing venv package (Debian/Ubuntu): install it only with passwordless sudo, never wait
     // for a password.
     std::cout << "python3 -m venv failed, trying to install python3-venv (sudo -n)...\n";
@@ -102,52 +114,48 @@ std::string EnvironmentManager::getPipExecutable(
 RunResult EnvironmentManager::installRequirements(
     const std::string& projectPath) {
 
+    // One try under a time limit. A failure is reported by the caller and the debugging
+    // continues; repairs (psycopg2-binary, removing broken lines, ...) need --auto-install.
+    const std::string pip = getPipExecutable(projectPath);
+    std::string install;
+
     std::string requirements = DependencyManager::findRequirementsTxt(projectPath);
-
-    if (requirements.empty()) {
-
-        std::cout << "requirements.txt not found, skipping dependency installation\n";
-        std::cout << "Starting import-based dependency detection...\n";
-
+    if (!requirements.empty()) {
+        std::cout << "Installing requirements.txt dependencies from: " << requirements << "\n";
+        install = ShellQuote::quote(pip) + " install --disable-pip-version-check -r " + ShellQuote::quote(requirements);
+    } else {
+        std::cout << "requirements.txt not found, installing the packages found in the imports\n";
         auto packages = DependencyManager::detectPythonImports(projectPath);
-
-        DependencyManager::installPythonPackages(projectPath, packages);
-
-        RunResult result;
-        result.exit_code = 0;
-        return result;
+        if (packages.empty()) {
+            std::cout << "No external Python packages detected\n";
+            RunResult none;
+            none.exit_code = 0;
+            return none;
+        }
+        install = ShellQuote::quote(pip) + " install --disable-pip-version-check";
+        for (const auto& p : packages) install += " " + ShellQuote::quote(DependencyManager::pipPackageName(p));
     }
 
-    std::cout << "Installing requirements.txt dependencies from: " << requirements << "\n";
+    auto runOnce = [&]() {
+        RunOptions options;
+        options.nonInteractive = true;
+        options.timeoutSec = phaseTimeout("setup");   // --setup-timeout, capped by --setup-budget
+        RunResult res;
+        if (options.timeoutSec == 0) {
+            res.exit_code = 1;
+            res.output = "skipped: time budget of the setup phase is used up\n";
+            return res;
+        }
+        std::cout << "$ " << install << "\n";
+        return run_process(install, options);
+    };
+    RunResult res = runOnce();
 
-    std::string pip = getPipExecutable(projectPath);
-
-    std::string cmd = ShellQuote::quote(pip) + " install -r " + ShellQuote::quote(requirements);
-
-    cmd += " --progress-bar on";
-
-    std::cout << "Running pip command:\n" << cmd << "\n";
-
-    std::cout << "Dependency installation started...\n";
-
-    int result = system(cmd.c_str());
-
-    // If requirements.txt install failed, retry with psycopg2-binary substitution
-    if (result != 0) {
+    if (res.exit_code != 0 && !requirements.empty() && WebEnvironmentManager::autoInstall()) {
+        // psycopg2 needs the PostgreSQL headers to compile; the binary wheel does not
         std::cout << "Retrying with psycopg2-binary substitution...\n";
-        std::string retryCmd = pip + " install -r '" + requirements +
-                               "' --progress-bar on"
-                               " || " + pip + " install psycopg2-binary";
-        // Install psycopg2-binary as override and retry the full requirements
-        std::string binaryFix = pip + " install psycopg2-binary 2>/dev/null";
-        if (system(binaryFix.c_str()) != 0) {}  // Ergebnis bewusst ignoriert
-        std::string retryFull = pip + " install -r '" + requirements + "' --progress-bar on";
-        result = system(retryFull.c_str());
+        if (system((ShellQuote::quote(pip) + " install psycopg2-binary 2>/dev/null").c_str()) != 0) {}  // Ergebnis bewusst ignoriert
+        res = runOnce();
     }
-
-    RunResult res;
-    res.exit_code = result;
-
     return res;
-
 }

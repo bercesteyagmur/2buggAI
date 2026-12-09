@@ -60,7 +60,7 @@ run_case() {
     DIR="$WORK/$name"
     make_project "$DIR"
     OUT="$(cd "$DIR" && env -i PATH="$PATH" HOME="$HOME" "$@" \
-           timeout 300 "$BUGGY" --path "$DIR/proj" --fix "missing semicolon" 2>&1)"
+           timeout 300 "$BUGGY" --path "$DIR/proj" --fix "missing semicolon" --max-iterations 5 2>&1)"
     RC=$?
     printf '%s\n' "$OUT" > "$WORK/$name.log"
 }
